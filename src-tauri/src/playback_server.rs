@@ -28,9 +28,15 @@ pub fn prepare_recording(device_id: &str, file_path: &str) -> Result<String, Str
         return Ok(filename);
     }
 
+    // URL-encode each path segment (preserving /) for special chars like [ ] @
+    let encoded_file_path: String = file_path
+        .split('/')
+        .map(|seg| urlencoding::encode(seg).into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
     let download_url = format!(
         "http://{}/cgi-bin/RPC_Loadfile{}",
-        dev.ip, file_path
+        dev.ip, encoded_file_path
     );
     let credentials = format!("{}:{}", dev.username, dev.password);
     let out_str = out_path.to_string_lossy().to_string();
@@ -42,6 +48,7 @@ pub fn prepare_recording(device_id: &str, file_path: &str) -> Result<String, Str
     let output = std::process::Command::new("curl")
         .args([
             "--digest",
+            "-g", // disable glob parsing for [ ] in filenames
             "-u",
             &credentials,
             "-o",
