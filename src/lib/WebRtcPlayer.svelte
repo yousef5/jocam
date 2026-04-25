@@ -34,11 +34,13 @@
 
       ws.onmessage = (ev) => {
         if (typeof ev.data === "string") {
-          // Codec info message from go2rtc
-          const msg = JSON.parse(ev.data);
-          if (msg.type === "mse") {
-            initMSE(msg.value);
-          }
+          // First message: {"type":"mse","value":"video/mp4; codecs=\"avc1.4D0029\""}
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === "mse" && msg.value) {
+              initMSE(msg.value);
+            }
+          } catch (_) {}
         } else if (ev.data instanceof ArrayBuffer && sb) {
           pushBuffer(ev.data);
         }
@@ -63,17 +65,16 @@
     }
   }
 
-  function initMSE(codecs: string) {
+  function initMSE(mimeType: string) {
+    // mimeType comes as full MIME: 'video/mp4; codecs="avc1.4D0029"'
     ms = new MediaSource();
     videoEl.src = URL.createObjectURL(ms);
 
     ms.addEventListener("sourceopen", () => {
-      const mime = `video/mp4; codecs="${codecs}"`;
       try {
-        if (MediaSource.isTypeSupported(mime)) {
-          sb = ms!.addSourceBuffer(mime);
+        if (MediaSource.isTypeSupported(mimeType)) {
+          sb = ms!.addSourceBuffer(mimeType);
         } else {
-          // Fallback codec
           sb = ms!.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
         }
         sb.mode = "segments";
