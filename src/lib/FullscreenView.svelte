@@ -3,12 +3,16 @@
   import type { CameraStream } from "./types";
   import WebRtcPlayer from "./WebRtcPlayer.svelte";
   import PtzControls from "./PtzControls.svelte";
+  import PlaybackPanel from "./PlaybackPanel.svelte";
   import { snapshot } from "./api";
 
   export let stream: CameraStream;
 
   const dispatch = createEventDispatcher<{ close: void }>();
 
+  type Mode = "live" | "playback";
+
+  let mode: Mode = "live";
   let showPtz = false;
   let useSubStream = false;
   let snapshotError = "";
@@ -21,6 +25,10 @@
 
   function close() {
     dispatch("close");
+  }
+
+  function setMode(m: Mode) {
+    mode = m;
   }
 
   async function handleSnapshot() {
@@ -61,30 +69,44 @@
     </button>
     <span class="cam-title">{title}</span>
     <div class="actions">
-      {#if snapshotError}
-        <span class="snap-error">{snapshotError}</span>
+      <!-- Mode toggle -->
+      <div class="mode-toggle">
+        <button class:active={mode === "live"} on:click={() => setMode("live")}>Live</button>
+        <button class:active={mode === "playback"} on:click={() => setMode("playback")}>Playback</button>
+      </div>
+
+      {#if mode === "live"}
+        {#if snapshotError}
+          <span class="snap-error">{snapshotError}</span>
+        {/if}
+        <button on:click={handleSnapshot} title="Take Snapshot">
+          &#x1F4F7; Snapshot
+        </button>
+        <button on:click={() => (useSubStream = !useSubStream)} title="Toggle stream quality">
+          {useSubStream ? "Main Stream" : "Sub Stream"}
+        </button>
+        <button
+          class:active={showPtz}
+          on:click={() => (showPtz = !showPtz)}
+          title="Toggle PTZ controls"
+        >
+          PTZ {showPtz ? "On" : "Off"}
+        </button>
       {/if}
-      <button on:click={handleSnapshot} title="Take Snapshot">
-        &#x1F4F7; Snapshot
-      </button>
-      <button on:click={() => (useSubStream = !useSubStream)} title="Toggle stream quality">
-        {useSubStream ? "Main Stream" : "Sub Stream"}
-      </button>
-      <button
-        class:active={showPtz}
-        on:click={() => (showPtz = !showPtz)}
-        title="Toggle PTZ controls"
-      >
-        PTZ {showPtz ? "On" : "Off"}
-      </button>
     </div>
   </div>
 
-  <!-- Video area -->
-  <div class="video-area">
-    <WebRtcPlayer streamName={effectiveStreamName} />
-    {#if showPtz}
-      <PtzControls deviceId={stream.device.id} channel={stream.channel.number} />
+  <!-- Content area -->
+  <div class="content-area">
+    {#if mode === "live"}
+      <div class="video-area">
+        <WebRtcPlayer streamName={effectiveStreamName} />
+        {#if showPtz}
+          <PtzControls deviceId={stream.device.id} channel={stream.channel.number} />
+        {/if}
+      </div>
+    {:else}
+      <PlaybackPanel device={stream.device} channel={stream.channel} />
     {/if}
   </div>
 </div>
@@ -99,7 +121,6 @@
     flex-direction: column;
   }
 
-  /* Top bar */
   .topbar {
     display: flex;
     align-items: center;
@@ -163,9 +184,42 @@
     font-size: 12px;
   }
 
-  /* Video area */
-  .video-area {
+  .mode-toggle {
+    display: flex;
+    gap: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+
+  .mode-toggle button {
+    border-radius: 0;
+    border: none;
+    padding: 5px 14px;
+    font-size: 12px;
+    font-weight: 500;
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+  }
+
+  .mode-toggle button.active {
+    background: var(--accent);
+    color: #111;
+    font-weight: 600;
+  }
+
+  .mode-toggle button:hover:not(.active) {
+    background: var(--bg-hover);
+  }
+
+  .content-area {
     flex: 1;
+    overflow: hidden;
+  }
+
+  .video-area {
+    width: 100%;
+    height: 100%;
     position: relative;
     overflow: hidden;
   }
