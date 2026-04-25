@@ -20,8 +20,8 @@
 
     if (!videoEl) return;
 
-    // Direct fMP4 stream from go2rtc — GStreamer in WebKitGTK handles playback
-    videoEl.src = `${GO2RTC}/api/stream.mp4?src=${encodeURIComponent(streamName)}`;
+    // HLS stream — WebKit natively supports HLS playback
+    videoEl.src = `${GO2RTC}/api/stream.m3u8?src=${encodeURIComponent(streamName)}`;
     videoEl.load();
     videoEl.play().catch(() => {});
   }
