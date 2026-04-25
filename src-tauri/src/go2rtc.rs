@@ -27,7 +27,8 @@ fn config_dir() -> PathBuf {
 }
 
 pub fn generate_config(devices: &[Device]) -> Result<String, String> {
-    let mut yaml = String::from("streams:\n");
+    // Allow WebSocket connections from any origin (needed for Tauri webview)
+    let mut yaml = String::from("api:\n  origin: \"*\"\n\nstreams:\n");
 
     for device in devices {
         let encoded_pass = urlencoding::encode(&device.password);
