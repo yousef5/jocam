@@ -11,29 +11,51 @@
   let imgEl: HTMLImageElement;
   let status: Status = "connecting";
   let errorMsg = "";
+  let interval: ReturnType<typeof setInterval> | null = null;
+  let retryCount = 0;
 
   const GO2RTC = "http://localhost:1984";
 
   function connect() {
     status = "connecting";
     errorMsg = "";
+    retryCount = 0;
+    loadFrame();
+    // Refresh at ~5 fps for grid view, fast enough for monitoring
+    interval = setInterval(loadFrame, 200);
+  }
 
+  function loadFrame() {
     if (!imgEl) return;
-
-    // Use MJPEG stream - universally supported in all webviews
-    imgEl.src = `${GO2RTC}/api/stream.mjpeg?src=${encodeURIComponent(streamName)}`;
+    // Add timestamp to prevent caching
+    imgEl.src = `${GO2RTC}/api/frame.jpeg?src=${encodeURIComponent(streamName)}&t=${Date.now()}`;
   }
 
   function handleLoad() {
-    status = "connected";
+    if (status !== "connected") {
+      status = "connected";
+    }
+    retryCount = 0;
   }
 
   function handleError() {
-    status = "error";
-    errorMsg = "Stream unavailable";
+    retryCount++;
+    if (retryCount > 3) {
+      status = "error";
+      errorMsg = "Stream unavailable";
+      stopInterval();
+    }
+  }
+
+  function stopInterval() {
+    if (interval) {
+      clearInterval(interval);
+      interval = null;
+    }
   }
 
   function cleanup() {
+    stopInterval();
     if (imgEl) {
       imgEl.src = "";
     }
