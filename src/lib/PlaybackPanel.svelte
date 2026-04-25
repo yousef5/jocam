@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { searchRecordings, downloadClip, prepareRecording } from "./api";
+  import { searchRecordings, downloadClip } from "./api";
   import type { Device, Channel, Recording } from "./types";
   import PlaybackTimeline from "./PlaybackTimeline.svelte";
 
@@ -37,6 +37,8 @@
   }
 
   // --- Player state ---
+  const PLAYBACK_SERVER = "http://127.0.0.1:9081";
+
   let videoEl: HTMLVideoElement;
   let currentIndex = -1;
   let isPlaying = false;
@@ -44,32 +46,21 @@
   let duration = 0;
   let playbackRate = 1;
   let videoError = "";
-  let videoSrc = "";
-  let preparing = false;
 
   $: currentRecording = currentIndex >= 0 && currentIndex < recordings.length
     ? recordings[currentIndex] : null;
 
-  // When currentRecording changes, prepare the video file via backend
-  $: if (currentRecording) {
-    loadRecording(currentRecording);
-  } else {
-    videoSrc = "";
+  // Convert "2026-04-25 10:00:08" → "2026_04_25_10_00_08" for RTSP
+  function toRtspTime(dt: string): string {
+    return dt.replace(/-/g, "_").replace(/ /g, "_").replace(/:/g, "_");
   }
 
-  async function loadRecording(rec: Recording) {
-    preparing = true;
-    videoError = "";
-    videoSrc = "";
-    try {
-      const filename = await prepareRecording(device.id, rec.file_path);
-      videoSrc = `playback://localhost/${encodeURIComponent(filename)}`;
-    } catch (e: any) {
-      videoError = String(e);
-    } finally {
-      preparing = false;
-    }
-  }
+  $: videoSrc = (() => {
+    if (!currentRecording) return "";
+    const start = toRtspTime(currentRecording.start_time);
+    const end = toRtspTime(currentRecording.end_time);
+    return `${PLAYBACK_SERVER}/playback?device_id=${encodeURIComponent(device.id)}&channel=${channel.number}&start=${start}&end=${end}`;
+  })();
 
   // Current playback position as seconds-of-day (for timeline indicator)
   $: playbackPositionSeconds = (() => {
@@ -297,19 +288,13 @@
         class="video-player"
       ></video>
     {/if}
-    {#if preparing}
-      <div class="video-loading-overlay">
-        <div class="spinner"></div>
-        <span>Loading recording...</span>
-      </div>
-    {/if}
     {#if videoError}
       <div class="video-error-overlay">
         <span>{videoError}</span>
-        <button on:click={() => { videoError = ""; if (currentRecording) loadRecording(currentRecording); }}>Retry</button>
+        <button on:click={() => { videoError = ""; currentIndex = currentIndex; }}>Retry</button>
       </div>
     {/if}
-    {#if !currentRecording && !preparing && !videoError}
+    {#if !currentRecording && !videoError}
       <div class="player-empty">
         <div class="player-empty-icon">&#x25B6;</div>
         <p>{recordings.length > 0 ? "Click timeline to play" : "Search for recordings to start"}</p>
@@ -448,32 +433,6 @@
     height: 100%;
     object-fit: contain;
     display: block;
-  }
-
-  .video-loading-overlay {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 12px;
-    background: rgba(0, 0, 0, 0.85);
-    color: var(--text-secondary);
-    font-size: 13px;
-  }
-
-  .spinner {
-    width: 32px;
-    height: 32px;
-    border: 3px solid var(--border);
-    border-top-color: var(--accent);
-    border-radius: 50%;
-    animation: spin 0.8s linear infinite;
-  }
-
-  @keyframes spin {
-    to { transform: rotate(360deg); }
   }
 
   .video-error-overlay {

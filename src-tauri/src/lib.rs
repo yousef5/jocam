@@ -10,12 +10,11 @@ use commands::*;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    playback_server::start_server();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .register_uri_scheme_protocol("playback", |_ctx, request| {
-            playback_server::serve_file(&request)
-        })
         .invoke_handler(tauri::generate_handler![
             get_devices,
             cmd_add_device,
@@ -34,7 +33,6 @@ pub fn run() {
             cmd_start_stream,
             cmd_stop_stream,
             cmd_download_clip,
-            cmd_prepare_recording,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

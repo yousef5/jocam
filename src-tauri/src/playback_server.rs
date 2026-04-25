@@ -1,200 +1,158 @@
 use crate::device;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::process::{Command, Stdio};
 
-/// Get the temp directory for cached recordings
-fn cache_dir() -> PathBuf {
-    std::env::temp_dir().join("jocam_playback")
+/// Start a local HTTP server on port 9081 for recording playback.
+/// Uses RTSP playback from Dahua devices — streams in real time.
+/// Endpoint: GET /playback?device_id=X&channel=N&start=YYYY_MM_DD_HH_MM_SS&end=YYYY_MM_DD_HH_MM_SS
+pub fn start_server() {
+    std::thread::spawn(|| {
+        let listener = match TcpListener::bind("127.0.0.1:9081") {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("Playback server failed to bind: {}", e);
+                return;
+            }
+        };
+        println!("Playback server listening on http://127.0.0.1:9081");
+
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                handle_request(stream);
+            });
+        }
+    });
 }
 
-/// Prepare a recording for playback: fetch from device via ffmpeg, save as MP4.
-/// Returns the filename (not full path) of the cached file.
-pub fn prepare_recording(device_id: &str, file_path: &str) -> Result<String, String> {
-    let dev = device::get_device(device_id).ok_or("Device not found")?;
-    let dir = cache_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+fn handle_request(mut tcp: std::net::TcpStream) {
+    let mut buf = [0u8; 4096];
+    let n = match tcp.read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+    let request = String::from_utf8_lossy(&buf[..n]);
 
-    // Stable filename from hash of device_id + file_path
-    let mut hasher = DefaultHasher::new();
-    device_id.hash(&mut hasher);
-    file_path.hash(&mut hasher);
-    let hash_val = hasher.finish();
-    let filename = format!("{:x}.mp4", hash_val);
-    let out_path = dir.join(&filename);
-
-    // Return cached file if it already exists
-    if out_path.exists() && std::fs::metadata(&out_path).map(|m| m.len() > 0).unwrap_or(false) {
-        return Ok(filename);
+    let first_line = request.lines().next().unwrap_or("");
+    if !first_line.starts_with("GET /playback?") {
+        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        let _ = tcp.write_all(resp.as_bytes());
+        return;
     }
 
-    // URL-encode each path segment (preserving /) for special chars like [ ] @
-    let encoded_file_path: String = file_path
-        .split('/')
-        .map(|seg| urlencoding::encode(seg).into_owned())
-        .collect::<Vec<_>>()
-        .join("/");
-    let download_url = format!(
-        "http://{}/cgi-bin/RPC_Loadfile{}",
-        dev.ip, encoded_file_path
+    let query = first_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .split('?')
+        .nth(1)
+        .unwrap_or("");
+
+    let mut device_id = String::new();
+    let mut channel = String::new();
+    let mut start = String::new();
+    let mut end = String::new();
+
+    for param in query.split('&') {
+        if let Some(val) = param.strip_prefix("device_id=") {
+            device_id = urlencoding::decode(val).unwrap_or_default().to_string();
+        } else if let Some(val) = param.strip_prefix("channel=") {
+            channel = val.to_string();
+        } else if let Some(val) = param.strip_prefix("start=") {
+            start = urlencoding::decode(val).unwrap_or_default().to_string();
+        } else if let Some(val) = param.strip_prefix("end=") {
+            end = urlencoding::decode(val).unwrap_or_default().to_string();
+        }
+    }
+
+    if device_id.is_empty() || channel.is_empty() || start.is_empty() || end.is_empty() {
+        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        let _ = tcp.write_all(resp.as_bytes());
+        return;
+    }
+
+    let dev = match device::get_device(&device_id) {
+        Some(d) => d,
+        None => {
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+
+    let encoded_pass = urlencoding::encode(&dev.password);
+    let rtsp_url = format!(
+        "rtsp://{}:{}@{}:554/cam/playback?channel={}&starttime={}&endtime={}",
+        dev.username, encoded_pass, dev.ip, channel, start, end
     );
-    let credentials = format!("{}:{}", dev.username, dev.password);
-    let out_str = out_path.to_string_lossy().to_string();
 
-    // Step 1: Download raw .dav file using curl (reliable digest auth)
-    let raw_path = dir.join(format!("{:x}.dav", hash_val));
-    let raw_str = raw_path.to_string_lossy().to_string();
-
-    let output = std::process::Command::new("curl")
+    // Stream recording via RTSP → ffmpeg → fragmented MP4 → TCP
+    let mut child = match Command::new("ffmpeg")
         .args([
-            "--digest",
-            "-g", // disable glob parsing for [ ] in filenames
-            "-u",
-            &credentials,
-            "-o",
-            &raw_str,
-            "-s",
-            "--fail",
-            "-L",
-            "--max-time",
-            "300",
-            &download_url,
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("curl error: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let _ = std::fs::remove_file(&raw_path);
-        return Err(format!(
-            "Download failed (curl exit {}): {}",
-            output.status.code().unwrap_or(-1),
-            stderr.chars().take(500).collect::<String>()
-        ));
-    }
-
-    // Step 2: Convert .dav to .mp4 with ffmpeg (local file, no network)
-    let output = std::process::Command::new("ffmpeg")
-        .args([
-            "-y",
             "-loglevel",
             "error",
+            "-rtsp_transport",
+            "tcp",
             "-i",
-            &raw_str,
+            &rtsp_url,
             "-c:v",
-            "copy",
+            "libx264",
+            "-preset",
+            "ultrafast",
             "-an",
             "-f",
             "mp4",
             "-movflags",
-            "+faststart",
-            &out_str,
+            "+frag_keyframe+empty_moov",
+            "pipe:1",
         ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("ffmpeg error: {}", e))?;
-
-    // Clean up raw .dav file
-    let _ = std::fs::remove_file(&raw_path);
-
-    if output.status.success() {
-        return Ok(filename);
-    }
-
-    // Fallback: full transcode if copy failed
-    // Re-download not needed — use the mp4 attempt's error to decide
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = std::fs::remove_file(&out_path);
-    Err(format!(
-        "ffmpeg conversion failed: {}",
-        stderr.chars().take(1000).collect::<String>()
-    ))
-}
-
-/// Serve a cached recording file for the playback:// protocol.
-/// Supports HTTP Range requests for seeking.
-pub fn serve_file(
-    request: &http::Request<Vec<u8>>,
-) -> http::Response<Vec<u8>> {
-    let path = request.uri().path().trim_start_matches('/');
-    let decoded = urlencoding::decode(path).unwrap_or_default();
-
-    // Sanitize: only allow filenames, no path traversal
-    let filename = decoded
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
-
-    if filename.is_empty() || filename.contains("..") {
-        return http::Response::builder()
-            .status(400)
-            .body(Vec::new())
-            .unwrap();
-    }
-
-    let file_path = cache_dir().join(filename);
-    let data = match std::fs::read(&file_path) {
-        Ok(d) => d,
-        Err(_) => {
-            return http::Response::builder()
-                .status(404)
-                .body(b"File not found".to_vec())
-                .unwrap();
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ffmpeg playback spawn failed: {}", e);
+            let resp = "HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n";
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
         }
     };
 
-    let total = data.len();
+    let headers = "HTTP/1.1 200 OK\r\n\
+        Content-Type: video/mp4\r\n\
+        Cache-Control: no-cache\r\n\
+        Access-Control-Allow-Origin: *\r\n\
+        Connection: close\r\n\r\n";
+    if tcp.write_all(headers.as_bytes()).is_err() {
+        let _ = child.kill();
+        return;
+    }
 
-    // Handle Range request for seeking
-    if let Some(range_val) = request
-        .headers()
-        .get("range")
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(range) = range_val.strip_prefix("bytes=") {
-            let parts: Vec<&str> = range.splitn(2, '-').collect();
-            let start: usize = parts[0].parse().unwrap_or(0);
-            let end: usize = if parts.len() > 1 && !parts[1].is_empty() {
-                parts[1].parse().unwrap_or(total.saturating_sub(1))
-            } else {
-                total.saturating_sub(1)
-            };
-            let end = end.min(total.saturating_sub(1));
-
-            if start >= total {
-                return http::Response::builder()
-                    .status(416)
-                    .header("content-range", format!("bytes */{}", total))
-                    .body(Vec::new())
-                    .unwrap();
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = [0u8; 65536];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tcp.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
-
-            let slice = data[start..=end].to_vec();
-            return http::Response::builder()
-                .status(206)
-                .header("content-type", "video/mp4")
-                .header(
-                    "content-range",
-                    format!("bytes {}-{}/{}", start, end, total),
-                )
-                .header("accept-ranges", "bytes")
-                .header("content-length", slice.len().to_string())
-                .body(slice)
-                .unwrap();
         }
     }
 
-    // Full response
-    http::Response::builder()
-        .status(200)
-        .header("content-type", "video/mp4")
-        .header("accept-ranges", "bytes")
-        .header("content-length", total.to_string())
-        .body(data)
-        .unwrap()
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Convert "2026-04-25 10:00:08" to "2026_04_25_10_00_08" for RTSP playback URL
+pub fn to_rtsp_time(datetime: &str) -> String {
+    datetime
+        .replace('-', "_")
+        .replace(' ', "_")
+        .replace(':', "_")
 }

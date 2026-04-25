@@ -1,7 +1,6 @@
 use crate::dahua::{ConnectionResult, DahuaClient, Recording};
 use crate::device::{self, Channel, Device, NewDevice, UpdateDevice};
 use crate::go2rtc::{self, Go2RtcStatus};
-use crate::playback_server;
 use crate::stream_server;
 use crate::xml_import;
 
@@ -135,18 +134,6 @@ pub fn cmd_start_stream(app: tauri::AppHandle, stream_name: String) -> Result<()
 pub fn cmd_stop_stream(stream_name: String) -> Result<(), String> {
     stream_server::stop_stream(&stream_name);
     Ok(())
-}
-
-#[tauri::command]
-pub async fn cmd_prepare_recording(
-    device_id: String,
-    file_path: String,
-) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
-        playback_server::prepare_recording(&device_id, &file_path)
-    })
-    .await
-    .map_err(|e| format!("Task error: {}", e))?
 }
 
 #[tauri::command]
