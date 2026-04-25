@@ -9,82 +9,143 @@
   type Status = "connecting" | "connected" | "error";
 
   let videoEl: HTMLVideoElement;
-  let pc: RTCPeerConnection | null = null;
+  let ws: WebSocket | null = null;
+  let ms: MediaSource | null = null;
+  let sb: SourceBuffer | null = null;
   let status: Status = "connecting";
   let errorMsg = "";
+  let queue: ArrayBuffer[] = [];
+  let appending = false;
 
-  async function connect() {
+  function connect() {
     status = "connecting";
     errorMsg = "";
+    cleanup();
 
     try {
-      pc = new RTCPeerConnection({ bundlePolicy: "max-bundle" });
+      const wsUrl = `ws://localhost:1984/api/ws?src=${encodeURIComponent(streamName)}`;
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
 
-      pc.addTransceiver("video", { direction: "recvonly" });
-      pc.addTransceiver("audio", { direction: "recvonly" });
+      ws.onopen = () => {
+        // Request MSE stream from go2rtc
+        ws!.send(JSON.stringify({ type: "mse" }));
+      };
 
-      pc.ontrack = (evt) => {
-        if (videoEl && evt.streams[0]) {
-          videoEl.srcObject = evt.streams[0];
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === "string") {
+          // First text message contains codec info, e.g. "mse" or codec string
+          const data = ev.data;
+          if (data.startsWith("mse")) {
+            // Parse codec from mse message: "mse codec" or just setup MediaSource
+            const codec = data.includes(" ") ? data.split(" ").slice(1).join(" ") : "";
+            setupMediaSource(codec);
+          }
+        } else if (ev.data instanceof ArrayBuffer) {
+          appendBuffer(ev.data);
         }
       };
 
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
+      ws.onerror = () => {
+        status = "error";
+        errorMsg = "WebSocket connection failed";
+      };
 
-      // Wait for ICE gathering (max 3 seconds)
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 3000);
-        pc!.onicegatheringstatechange = () => {
-          if (pc!.iceGatheringState === "complete") {
-            clearTimeout(timer);
-            resolve();
-          }
-        };
-        if (pc!.iceGatheringState === "complete") {
-          clearTimeout(timer);
-          resolve();
+      ws.onclose = () => {
+        if (status === "connecting") {
+          status = "error";
+          errorMsg = "Connection closed";
         }
-      });
-
-      const sdp = pc.localDescription!.sdp;
-
-      const response = await fetch(
-        `http://localhost:1984/api/webrtc?src=${encodeURIComponent(streamName)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/sdp" },
-          body: sdp,
-        }
-      );
-
-      if (!response.ok) {
-        throw new Error(`go2rtc responded ${response.status}: ${response.statusText}`);
-      }
-
-      const answerSdp = await response.text();
-      await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
-
-      status = "connected";
+      };
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
       status = "error";
-      cleanup();
     }
   }
 
-  function cleanup() {
-    if (pc) {
-      pc.close();
-      pc = null;
+  function setupMediaSource(codec: string) {
+    ms = new MediaSource();
+    videoEl.src = URL.createObjectURL(ms);
+
+    ms.addEventListener("sourceopen", () => {
+      try {
+        // Use codec from go2rtc or fallback
+        const mimeType = codec
+          ? `video/mp4; codecs="${codec}"`
+          : 'video/mp4; codecs="avc1.640028"';
+
+        // Try the provided codec, fall back to a basic one
+        if (MediaSource.isTypeSupported(mimeType)) {
+          sb = ms!.addSourceBuffer(mimeType);
+        } else {
+          sb = ms!.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+        }
+
+        sb.mode = "segments";
+        sb.addEventListener("updateend", flushQueue);
+        status = "connected";
+      } catch (e) {
+        errorMsg = e instanceof Error ? e.message : String(e);
+        status = "error";
+      }
+    });
+  }
+
+  function appendBuffer(data: ArrayBuffer) {
+    if (!sb) return;
+    queue.push(data);
+    flushQueue();
+  }
+
+  function flushQueue() {
+    if (!sb || appending || queue.length === 0) return;
+    if (sb.updating) return;
+
+    appending = true;
+    const buf = queue.shift()!;
+    try {
+      sb.appendBuffer(buf);
+    } catch (e) {
+      // QuotaExceededError — remove old data
+      if (sb.buffered.length > 0) {
+        const start = sb.buffered.start(0);
+        const end = sb.buffered.end(sb.buffered.length - 1);
+        if (end - start > 30) {
+          try {
+            sb.remove(start, end - 10);
+          } catch (_) {}
+        }
+      }
+      queue.unshift(buf);
     }
+    appending = false;
+  }
+
+  function cleanup() {
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+      ws = null;
+    }
+    if (sb) {
+      try { sb.abort(); } catch (_) {}
+      sb = null;
+    }
+    if (ms && ms.readyState === "open") {
+      try { ms.endOfStream(); } catch (_) {}
+    }
+    ms = null;
+    queue = [];
+    appending = false;
     if (videoEl) {
-      videoEl.srcObject = null;
+      videoEl.src = "";
     }
   }
 
   function retry() {
-    cleanup();
     connect();
   }
 
@@ -192,7 +253,6 @@
     background: var(--accent-hover);
   }
 
-  /* Spinner */
   .spinner {
     width: 32px;
     height: 32px;
