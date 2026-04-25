@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, createEventDispatcher } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { startStream, stopStream } from "./api";
 
   export let streamName: string;
   export let muted: boolean = true;
@@ -11,46 +13,48 @@
   let imgEl: HTMLImageElement;
   let status: Status = "connecting";
   let errorMsg = "";
+  let unlisten: UnlistenFn | null = null;
 
-  // Local MJPEG server powered by ffmpeg — real-time, 12fps
-  const STREAM_SERVER = "http://127.0.0.1:9080";
-
-  function connect() {
+  async function connect() {
     status = "connecting";
     errorMsg = "";
 
-    if (!imgEl) return;
+    try {
+      // Listen for frame events
+      unlisten = await listen<{ name: string; data: string }>(
+        "stream-frame",
+        (event) => {
+          if (event.payload.name !== streamName) return;
+          if (imgEl) {
+            imgEl.src = `data:image/jpeg;base64,${event.payload.data}`;
+          }
+          if (status === "connecting") status = "connected";
+        }
+      );
 
-    // Use sub stream for grid view (lower res, faster)
-    const src = `${STREAM_SERVER}/stream?name=${encodeURIComponent(streamName + "_sub")}`;
-    imgEl.src = src;
+      // Tell backend to start the stream
+      await startStream(streamName);
 
-    // Timeout after 15s
-    setTimeout(() => {
-      if (status === "connecting") {
-        status = "error";
-        errorMsg = "Connection timeout";
-      }
-    }, 15000);
-  }
-
-  function handleLoad() {
-    if (status !== "connected") {
-      status = "connected";
-    }
-  }
-
-  function handleError() {
-    if (status !== "connected") {
+      // Timeout: if no frame arrives in 15s, show error
+      setTimeout(() => {
+        if (status === "connecting") {
+          status = "error";
+          errorMsg = "Connection timeout";
+        }
+      }, 15000);
+    } catch (e: any) {
       status = "error";
-      errorMsg = "Stream unavailable";
+      errorMsg = e?.message || e || "Failed to start stream";
     }
   }
 
   function cleanup() {
-    if (imgEl) {
-      imgEl.src = "";
+    if (unlisten) {
+      unlisten();
+      unlisten = null;
     }
+    stopStream(streamName).catch(() => {});
+    if (imgEl) imgEl.src = "";
   }
 
   function retry() {
@@ -75,8 +79,6 @@
   <img
     bind:this={imgEl}
     alt={streamName}
-    on:load={handleLoad}
-    on:error={handleError}
     on:click={handleClick}
     class:hidden={status !== "connected"}
   />

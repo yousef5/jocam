@@ -2050,10 +2050,12 @@ dependencies = [
 name = "jocam"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bollard",
  "digest_auth",
  "dirs",
  "futures-util",
+ "http",
  "lazy_static",
  "quick-xml 0.37.5",
  "reqwest 0.12.28",

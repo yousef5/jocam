@@ -11,7 +11,7 @@
   }>();
 
   let contextMenuVisible = false;
-  let useSubStream = false;
+  let useSubStream = true;
 
   $: effectiveStream = useSubStream
     ? { ...stream, streamName: stream.streamName + "_sub" }

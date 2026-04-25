@@ -1,155 +1,190 @@
 use crate::device;
-use std::io::Read;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use std::collections::HashMap;
-use std::io::Write;
-use std::net::TcpListener;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use tauri::{AppHandle, Emitter};
 
-struct StreamProcess {
-    child: Child,
+struct ActiveStream {
+    stop: Arc<AtomicBool>,
 }
 
-impl Drop for StreamProcess {
+impl Drop for ActiveStream {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
 lazy_static::lazy_static! {
-    static ref STREAMS: Arc<Mutex<HashMap<String, Arc<Mutex<StreamProcess>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    static ref STREAMS: Mutex<HashMap<String, ActiveStream>> = Mutex::new(HashMap::new());
 }
 
-/// Start the MJPEG HTTP server on port 9080
-/// Each stream is served at /stream?name=<stream_name>
-pub fn start_server() {
-    std::thread::spawn(|| {
-        let listener = match TcpListener::bind("127.0.0.1:9080") {
-            Ok(l) => l,
+#[derive(Clone, serde::Serialize)]
+pub struct FrameEvent {
+    pub name: String,
+    pub data: String, // base64-encoded JPEG
+}
+
+/// Start streaming frames for the given stream name via Tauri events.
+/// Each JPEG frame is emitted as a `stream-frame` event with base64 data.
+pub fn start_stream(app: &AppHandle, stream_name: &str) -> Result<(), String> {
+    // Already active — no-op
+    if STREAMS.lock().unwrap().contains_key(stream_name) {
+        return Ok(());
+    }
+
+    let rtsp_url =
+        build_rtsp_url(stream_name).ok_or_else(|| format!("Stream '{}' not found", stream_name))?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let name = stream_name.to_string();
+    let app_clone = app.clone();
+
+    std::thread::spawn(move || {
+        let mut child = match Command::new("ffmpeg")
+            .args([
+                "-rtsp_transport",
+                "tcp",
+                "-i",
+                &rtsp_url,
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "8",
+                "-r",
+                "12",
+                "-an",
+                "-",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
             Err(e) => {
-                eprintln!("Stream server failed to bind: {}", e);
+                eprintln!("ffmpeg spawn failed for {}: {}", name, e);
                 return;
             }
         };
-        println!("Stream server listening on http://127.0.0.1:9080");
 
-        for stream in listener.incoming().flatten() {
-            std::thread::spawn(move || {
-                handle_connection(stream);
-            });
-        }
-    });
-}
+        let mut stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => return,
+        };
 
-fn handle_connection(mut tcp: std::net::TcpStream) {
-    let mut buf = [0u8; 2048];
-    let n = match tcp.read(&mut buf) {
-        Ok(n) => n,
-        Err(_) => return,
-    };
-    let request = String::from_utf8_lossy(&buf[..n]);
+        let mut buffer: Vec<u8> = Vec::with_capacity(256 * 1024);
+        let mut read_buf = [0u8; 65536];
 
-    // Parse GET /stream?name=xxx
-    let first_line = request.lines().next().unwrap_or("");
-    if !first_line.starts_with("GET /stream?") {
-        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-        let _ = tcp.write_all(resp.as_bytes());
-        return;
-    }
-
-    let query = first_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("")
-        .split('?')
-        .nth(1)
-        .unwrap_or("");
-
-    let mut stream_name = String::new();
-    for param in query.split('&') {
-        if let Some(val) = param.strip_prefix("name=") {
-            stream_name = urlencoding::decode(val).unwrap_or_default().to_string();
-        }
-    }
-
-    if stream_name.is_empty() {
-        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
-        let _ = tcp.write_all(resp.as_bytes());
-        return;
-    }
-
-    // Find the device and build RTSP URL
-    let rtsp_url = build_rtsp_url(&stream_name);
-    if rtsp_url.is_none() {
-        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-        let _ = tcp.write_all(resp.as_bytes());
-        return;
-    }
-    let rtsp_url = rtsp_url.unwrap();
-
-    // Start ffmpeg for this stream
-    let mut child = match Command::new("ffmpeg")
-        .args([
-            "-rtsp_transport", "tcp",
-            "-i", &rtsp_url,
-            "-f", "mpjpeg",
-            "-q:v", "8",
-            "-r", "12",
-            "-an",
-            "-fps_mode", "drop",
-            "-",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Failed to start ffmpeg: {}", e);
-            let resp = "HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n";
-            let _ = tcp.write_all(resp.as_bytes());
-            return;
-        }
-    };
-
-    // Send HTTP response headers
-    let headers = "HTTP/1.1 200 OK\r\n\
-        Content-Type: multipart/x-mixed-replace; boundary=ffmpeg\r\n\
-        Cache-Control: no-cache\r\n\
-        Access-Control-Allow-Origin: *\r\n\
-        Connection: close\r\n\r\n";
-    if tcp.write_all(headers.as_bytes()).is_err() {
-        let _ = child.kill();
-        return;
-    }
-
-    // Pipe ffmpeg stdout to TCP
-    if let Some(mut stdout) = child.stdout.take() {
-        let mut buf = [0u8; 65536];
-        loop {
-            match stdout.read(&mut buf) {
+        while !stop_clone.load(Ordering::Relaxed) {
+            match stdout.read(&mut read_buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if tcp.write_all(&buf[..n]).is_err() {
-                        break;
+                    buffer.extend_from_slice(&read_buf[..n]);
+
+                    // Extract the latest complete JPEG frame
+                    if let Some(frame) = extract_last_jpeg(&mut buffer) {
+                        let b64 = STANDARD.encode(&frame);
+                        let _ = app_clone.emit(
+                            "stream-frame",
+                            FrameEvent {
+                                name: name.clone(),
+                                data: b64,
+                            },
+                        );
+                    }
+
+                    // Prevent unbounded growth if no frames found
+                    if buffer.len() > 512 * 1024 {
+                        buffer.clear();
                     }
                 }
                 Err(_) => break,
             }
         }
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Remove from active streams on exit
+        STREAMS.lock().unwrap().remove(&name);
+    });
+
+    STREAMS
+        .lock()
+        .unwrap()
+        .insert(stream_name.to_string(), ActiveStream { stop });
+
+    Ok(())
+}
+
+/// Stop an active stream.
+pub fn stop_stream(stream_name: &str) {
+    if let Some(s) = STREAMS.lock().unwrap().remove(stream_name) {
+        s.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JPEG frame extraction
+// ---------------------------------------------------------------------------
+
+/// Scan the buffer for complete JPEG frames (SOI 0xFFD8 → EOI 0xFFD9).
+/// Returns the *last* complete frame and removes all consumed data from the buffer.
+fn extract_last_jpeg(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut last_frame: Option<Vec<u8>> = None;
+
+    loop {
+        let soi = match find_marker(buffer, 0xFF, 0xD8, 0) {
+            Some(p) => p,
+            None => break,
+        };
+        let eoi = match find_marker(buffer, 0xFF, 0xD9, soi + 2) {
+            Some(p) => p,
+            None => break,
+        };
+
+        let end = eoi + 2;
+        last_frame = Some(buffer[soi..end].to_vec());
+        buffer.drain(..end);
     }
 
-    let _ = child.kill();
+    last_frame
 }
+
+fn find_marker(buf: &[u8], b1: u8, b2: u8, offset: usize) -> Option<usize> {
+    if buf.len() < 2 {
+        return None;
+    }
+    for i in offset..buf.len() - 1 {
+        if buf[i] == b1 && buf[i + 1] == b2 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// RTSP URL builder
+// ---------------------------------------------------------------------------
 
 fn build_rtsp_url(stream_name: &str) -> Option<String> {
     let devices = device::load_devices();
 
     for dev in &devices {
-        let base = dev.name.to_lowercase().replace(' ', "_");
-        let base = base.replace(['(', ')', '+'], "");
+        let base = dev
+            .name
+            .to_lowercase()
+            .replace(' ', "_")
+            .replace(['(', ')', '+'], "");
 
         for ch in &dev.channels {
             if !ch.enabled {

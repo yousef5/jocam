@@ -18,3 +18,4 @@ export async function searchRecordings(deviceId: string, channel: number, start:
 export async function startStream(streamName: string): Promise<void> { return invoke("cmd_start_stream", { streamName }); }
 export async function stopStream(streamName: string): Promise<void> { return invoke("cmd_stop_stream", { streamName }); }
 export async function downloadClip(deviceId: string, filePath: string, startOffset: number, duration: number): Promise<number[]> { return invoke("cmd_download_clip", { deviceId, filePath, startOffset, duration }); }
+export async function prepareRecording(deviceId: string, filePath: string): Promise<string> { return invoke("cmd_prepare_recording", { deviceId, filePath }); }

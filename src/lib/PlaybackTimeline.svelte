@@ -150,12 +150,28 @@
     clipEndPct = -1;
   }
 
-  // --- Pan (scroll wheel) ---
+  // --- Zoom with mouse wheel ---
   function handleWheel(e: WheelEvent) {
-    if (zoom === 24) return;
     e.preventDefault();
-    const step = viewDurationSeconds * 0.1;
-    viewStartSeconds = Math.max(0, Math.min(86400 - viewDurationSeconds, viewStartSeconds + (e.deltaY > 0 ? step : -step)));
+    // Get mouse position as seconds-of-day (zoom center)
+    const pct = pctFromEvent(e as unknown as MouseEvent);
+    const centerSeconds = secondsFromPct(pct);
+
+    // Find current zoom index and move up/down
+    const idx = zoomLevels.indexOf(zoom);
+    let newIdx: number;
+    if (e.deltaY > 0) {
+      // Scroll down = zoom out
+      newIdx = Math.min(zoomLevels.length - 1, idx + 1);
+    } else {
+      // Scroll up = zoom in
+      newIdx = Math.max(0, idx - 1);
+    }
+
+    if (newIdx === idx) return;
+    zoom = zoomLevels[newIdx];
+    // Re-center view on mouse position
+    viewStartSeconds = Math.max(0, Math.min(86400 - viewDurationSeconds, centerSeconds - viewDurationSeconds / 2));
   }
 
   // Tooltip
