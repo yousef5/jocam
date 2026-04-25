@@ -1,9 +1,19 @@
 <script lang="ts">
-  import { currentView } from "$lib/stores";
+  import { onMount } from "svelte";
+  import { currentView, devices } from "$lib/stores";
+  import { getDevices } from "$lib/api";
   import Sidebar from "$lib/Sidebar.svelte";
   import DeviceManager from "$lib/DeviceManager.svelte";
   import LiveView from "$lib/LiveView.svelte";
   import PlaybackView from "$lib/PlaybackView.svelte";
+
+  onMount(async () => {
+    try {
+      $devices = await getDevices();
+    } catch (e) {
+      console.error("Failed to load devices:", e);
+    }
+  });
 </script>
 
 <div id="app">

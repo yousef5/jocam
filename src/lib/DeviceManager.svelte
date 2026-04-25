@@ -249,11 +249,10 @@
       </div>
       <div class="modal-body">
         <p class="import-hint">
-          Dahua XML exports encrypt device passwords. Enter the password used during export to decrypt them.
-          Leave blank if the XML was exported without password protection.
+          Dahua XML exports contain encrypted passwords that cannot be used. Enter the actual device password to apply to all imported devices.
         </p>
         <div class="field">
-          <label for="xml-password">XML Export Password</label>
+          <label for="xml-password">Device Password</label>
           <input
             id="xml-password"
             type="password"
