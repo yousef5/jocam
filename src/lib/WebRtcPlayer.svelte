@@ -8,57 +8,85 @@
 
   type Status = "connecting" | "connected" | "error";
 
-  let imgEl: HTMLImageElement;
+  let containerEl: HTMLDivElement;
   let status: Status = "connecting";
   let errorMsg = "";
-  let timeout: ReturnType<typeof setTimeout> | null = null;
+  let running = false;
+  let retryCount = 0;
+
+  // Double-buffer: load next frame in background, swap when ready
+  let displayImg: HTMLImageElement;
+  let bufferImg: HTMLImageElement;
 
   const GO2RTC = "http://localhost:1984";
 
   function connect() {
     status = "connecting";
     errorMsg = "";
+    retryCount = 0;
+    running = true;
 
-    if (!imgEl) return;
+    // Use sub stream for grid (faster, lower res)
+    // The streamName already comes without _sub suffix
+    displayImg = new Image();
+    bufferImg = new Image();
 
-    // MJPEG stream - continuous real-time frames via multipart HTTP
-    imgEl.src = `${GO2RTC}/api/stream.mjpeg?src=${encodeURIComponent(streamName)}`;
+    displayImg.style.cssText = "width:100%;height:100%;object-fit:contain;display:block;cursor:pointer;";
+    displayImg.onclick = (e) => dispatch("click", e as MouseEvent);
 
-    // If no load event after 15s, show error
-    timeout = setTimeout(() => {
-      if (status === "connecting") {
-        status = "error";
-        errorMsg = "Connection timeout";
-      }
-    }, 15000);
+    bufferImg.onload = onBufferLoad;
+    bufferImg.onerror = onBufferError;
+
+    // Append display image
+    if (containerEl.querySelector("img")) {
+      containerEl.querySelector("img")!.remove();
+    }
+    containerEl.insertBefore(displayImg, containerEl.firstChild);
+
+    loadNext();
   }
 
-  function handleLoad() {
+  function loadNext() {
+    if (!running) return;
+    bufferImg.src = `${GO2RTC}/api/frame.jpeg?src=${encodeURIComponent(streamName)}&t=${Date.now()}`;
+  }
+
+  function onBufferLoad() {
+    if (!running) return;
+
+    // Swap: copy loaded buffer to display
+    displayImg.src = bufferImg.src;
+
     if (status !== "connected") {
       status = "connected";
-      if (timeout) {
-        clearTimeout(timeout);
-        timeout = null;
-      }
     }
+    retryCount = 0;
+
+    // Immediately load next frame
+    requestAnimationFrame(loadNext);
   }
 
-  function handleError() {
-    status = "error";
-    errorMsg = "Stream unavailable";
-    if (timeout) {
-      clearTimeout(timeout);
-      timeout = null;
+  function onBufferError() {
+    if (!running) return;
+    retryCount++;
+    if (retryCount > 10) {
+      status = "error";
+      errorMsg = "Stream unavailable";
+      running = false;
+    } else {
+      setTimeout(loadNext, 1000);
     }
   }
 
   function cleanup() {
-    if (timeout) {
-      clearTimeout(timeout);
-      timeout = null;
+    running = false;
+    if (bufferImg) {
+      bufferImg.onload = null;
+      bufferImg.onerror = null;
+      bufferImg.src = "";
     }
-    if (imgEl) {
-      imgEl.src = "";
+    if (displayImg) {
+      displayImg.src = "";
     }
   }
 
@@ -80,17 +108,7 @@
   });
 </script>
 
-<div class="player-wrapper">
-  <img
-    bind:this={imgEl}
-    alt={streamName}
-    on:load={handleLoad}
-    on:error={handleError}
-    on:click={handleClick}
-    class:clickable={true}
-    class:hidden={status !== "connected"}
-  />
-
+<div class="player-wrapper" bind:this={containerEl}>
   {#if status === "connecting"}
     <div class="overlay connecting">
       <div class="spinner"></div>
@@ -117,21 +135,6 @@
     justify-content: center;
   }
 
-  img {
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    display: block;
-  }
-
-  img.clickable {
-    cursor: pointer;
-  }
-
-  img.hidden {
-    visibility: hidden;
-  }
-
   .overlay {
     position: absolute;
     inset: 0;
@@ -143,6 +146,7 @@
     background: rgba(0, 0, 0, 0.7);
     color: var(--text-primary);
     font-size: 13px;
+    z-index: 1;
   }
 
   .overlay.error {
