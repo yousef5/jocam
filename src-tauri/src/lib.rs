@@ -9,9 +9,6 @@ use commands::*;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Start the MJPEG stream server
-    stream_server::start_server();
-
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -30,6 +27,9 @@ pub fn run() {
             cmd_ptz_stop,
             cmd_snapshot,
             cmd_search_recordings,
+            cmd_start_stream,
+            cmd_stop_stream,
+            cmd_download_clip,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

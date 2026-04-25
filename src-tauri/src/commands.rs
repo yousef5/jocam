@@ -1,6 +1,7 @@
 use crate::dahua::{ConnectionResult, DahuaClient, Recording};
 use crate::device::{self, Channel, Device, NewDevice, UpdateDevice};
 use crate::go2rtc::{self, Go2RtcStatus};
+use crate::stream_server;
 use crate::xml_import;
 
 #[tauri::command]
@@ -122,6 +123,33 @@ pub async fn cmd_search_recordings(
     let device = device::get_device(&device_id).ok_or("Device not found")?;
     let client = DahuaClient::new(&device);
     client.search_recordings(channel, &start, &end).await
+}
+
+#[tauri::command]
+pub fn cmd_start_stream(app: tauri::AppHandle, stream_name: String) -> Result<(), String> {
+    stream_server::start_stream(&app, &stream_name)
+}
+
+#[tauri::command]
+pub fn cmd_stop_stream(stream_name: String) -> Result<(), String> {
+    stream_server::stop_stream(&stream_name);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cmd_download_clip(
+    device_id: String,
+    file_path: String,
+    start_offset: f64,
+    duration: f64,
+) -> Result<Vec<u8>, String> {
+    let device = device::get_device(&device_id).ok_or("Device not found")?;
+    let client = DahuaClient::new(&device);
+    tokio::task::spawn_blocking(move || {
+        client.download_clip(&file_path, start_offset, duration)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 fn regenerate_go2rtc_config() {

@@ -234,6 +234,70 @@ impl DahuaClient {
         let _ = self.digest_get(&format!("/cgi-bin/mediaFileFind.cgi?action=close&object={}", object_id)).await;
         Ok(recordings)
     }
+
+    pub fn download_clip(
+        &self,
+        file_path: &str,
+        start_offset: f64,
+        duration: f64,
+    ) -> Result<Vec<u8>, String> {
+        let encoded_path = urlencoding::encode(file_path);
+        let source_url = format!(
+            "http://{}:{}@{}/cgi-bin/RPC_Loadfile/{}",
+            self.username,
+            urlencoding::encode(&self.password),
+            self.ip,
+            encoded_path
+        );
+
+        let child = std::process::Command::new("ffmpeg")
+            .args([
+                "-ss", &format!("{:.2}", start_offset),
+                "-i", &source_url,
+                "-t", &format!("{:.2}", duration),
+                "-c", "copy",
+                "-f", "mp4",
+                "-movflags", "+faststart",
+                "pipe:1",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to start ffmpeg: {}", e))?;
+
+        let output = child.wait_with_output().map_err(|e| format!("ffmpeg error: {}", e))?;
+
+        if !output.status.success() {
+            // Retry with re-encoding if copy mode failed
+            let child = std::process::Command::new("ffmpeg")
+                .args([
+                    "-ss", &format!("{:.2}", start_offset),
+                    "-i", &source_url,
+                    "-t", &format!("{:.2}", duration),
+                    "-c:v", "libx264",
+                    "-preset", "fast",
+                    "-c:a", "aac",
+                    "-f", "mp4",
+                    "-movflags", "+frag_keyframe+empty_moov",
+                    "pipe:1",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed to start ffmpeg (transcode): {}", e))?;
+
+            let output = child.wait_with_output().map_err(|e| format!("ffmpeg transcode error: {}", e))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("ffmpeg failed: {}", stderr.chars().take(500).collect::<String>()));
+            }
+            return Ok(output.stdout);
+        }
+
+        Ok(output.stdout)
+    }
 }
 
 fn parse_key_value(body: &str, key: &str) -> Option<String> {
