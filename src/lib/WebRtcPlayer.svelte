@@ -8,7 +8,7 @@
 
   type Status = "connecting" | "connected" | "error";
 
-  let videoEl: HTMLVideoElement;
+  let imgEl: HTMLImageElement;
   let status: Status = "connecting";
   let errorMsg = "";
 
@@ -18,50 +18,24 @@
     status = "connecting";
     errorMsg = "";
 
-    if (!videoEl) return;
+    if (!imgEl) return;
 
-    videoEl.src = `${GO2RTC}/api/stream.mp4?src=${encodeURIComponent(streamName)}`;
-    videoEl.load();
+    // Use MJPEG stream - universally supported in all webviews
+    imgEl.src = `${GO2RTC}/api/stream.mjpeg?src=${encodeURIComponent(streamName)}`;
   }
 
-  function handlePlaying() {
+  function handleLoad() {
     status = "connected";
   }
 
   function handleError() {
     status = "error";
-    const err = videoEl?.error;
-    if (err) {
-      switch (err.code) {
-        case MediaError.MEDIA_ERR_NETWORK:
-          errorMsg = "Network error - check go2rtc";
-          break;
-        case MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED:
-          errorMsg = "Stream not available";
-          break;
-        default:
-          errorMsg = `Media error (${err.code})`;
-      }
-    } else {
-      errorMsg = "Failed to load stream";
-    }
-  }
-
-  function handleStalled() {
-    // Give it a few seconds before showing error
-    setTimeout(() => {
-      if (videoEl && videoEl.readyState < 2 && status === "connecting") {
-        status = "error";
-        errorMsg = "Stream stalled";
-      }
-    }, 10000);
+    errorMsg = "Stream unavailable";
   }
 
   function cleanup() {
-    if (videoEl) {
-      videoEl.pause();
-      videoEl.removeAttribute("src");
-      videoEl.load();
+    if (imgEl) {
+      imgEl.src = "";
     }
   }
 
@@ -84,18 +58,15 @@
 </script>
 
 <div class="player-wrapper">
-  <!-- svelte-ignore a11y-media-has-caption -->
-  <video
-    bind:this={videoEl}
-    {muted}
-    autoplay
-    playsinline
-    on:playing={handlePlaying}
+  <img
+    bind:this={imgEl}
+    alt={streamName}
+    on:load={handleLoad}
     on:error={handleError}
-    on:stalled={handleStalled}
     on:click={handleClick}
     class:clickable={true}
-  ></video>
+    class:hidden={status !== "connected"}
+  />
 
   {#if status === "connecting"}
     <div class="overlay connecting">
@@ -106,7 +77,7 @@
     <div class="overlay error">
       <span class="error-icon">&#x26A0;</span>
       <span class="error-msg">{errorMsg || "Stream error"}</span>
-      <button class="retry-btn" on:click={retry}>Retry</button>
+      <button class="retry-btn" on:click|stopPropagation={retry}>Retry</button>
     </div>
   {/if}
 </div>
@@ -123,15 +94,19 @@
     justify-content: center;
   }
 
-  video {
+  img {
     width: 100%;
     height: 100%;
     object-fit: contain;
     display: block;
   }
 
-  video.clickable {
+  img.clickable {
     cursor: pointer;
+  }
+
+  img.hidden {
+    visibility: hidden;
   }
 
   .overlay {
