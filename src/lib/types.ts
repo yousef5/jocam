@@ -52,7 +52,21 @@ export interface Recording {
 }
 
 export type View = "live" | "playback" | "devices";
-export type GridLayout = "2x2" | "3x3" | "4x4";
+export type GridLayout = 1 | 2 | 4 | 8 | 16 | 32;
+
+export interface GridSizeConfig {
+  cols: number;
+  rows: number;
+}
+
+export const GRID_CONFIGS: Record<GridLayout, GridSizeConfig> = {
+  1:  { cols: 1, rows: 1 },
+  2:  { cols: 2, rows: 1 },
+  4:  { cols: 2, rows: 2 },
+  8:  { cols: 4, rows: 2 },
+  16: { cols: 4, rows: 4 },
+  32: { cols: 8, rows: 4 },
+};
 
 export interface CameraStream {
   device: Device;
