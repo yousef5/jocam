@@ -15,3 +15,6 @@ export async function ptzControl(deviceId: string, channel: number, action: stri
 export async function ptzStop(deviceId: string, channel: number, action: string): Promise<boolean> { return invoke("cmd_ptz_stop", { deviceId, channel, action }); }
 export async function snapshot(deviceId: string, channel: number): Promise<number[]> { return invoke("cmd_snapshot", { deviceId, channel }); }
 export async function searchRecordings(deviceId: string, channel: number, start: string, end: string): Promise<Recording[]> { return invoke("cmd_search_recordings", { deviceId, channel, start, end }); }
+export async function startStream(streamName: string): Promise<void> { return invoke("cmd_start_stream", { streamName }); }
+export async function stopStream(streamName: string): Promise<void> { return invoke("cmd_stop_stream", { streamName }); }
+export async function downloadClip(deviceId: string, filePath: string, startOffset: number, duration: number): Promise<number[]> { return invoke("cmd_download_clip", { deviceId, filePath, startOffset, duration }); }
