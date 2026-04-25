@@ -8,76 +8,49 @@
 
   type Status = "connecting" | "connected" | "error";
 
-  let canvasEl: HTMLCanvasElement;
+  let videoEl: HTMLVideoElement;
   let status: Status = "connecting";
   let errorMsg = "";
-  let running = false;
-  let retryCount = 0;
-  let ctx: CanvasRenderingContext2D | null = null;
 
   const GO2RTC = "http://localhost:1984";
 
   function connect() {
     status = "connecting";
     errorMsg = "";
-    retryCount = 0;
-    running = true;
-    ctx = canvasEl.getContext("2d");
-    loadFrame();
+
+    if (!videoEl) return;
+
+    // Direct fMP4 stream from go2rtc — GStreamer in WebKitGTK handles playback
+    videoEl.src = `${GO2RTC}/api/stream.mp4?src=${encodeURIComponent(streamName)}`;
+    videoEl.load();
+    videoEl.play().catch(() => {});
   }
 
-  function loadFrame() {
-    if (!running) return;
+  function handlePlaying() {
+    status = "connected";
+  }
 
-    const img = new Image();
-    img.crossOrigin = "anonymous";
+  function handleLoadedData() {
+    status = "connected";
+  }
 
-    img.onload = () => {
-      if (!running || !ctx) return;
-
-      // Resize canvas to match image on first frame
-      if (canvasEl.width !== img.naturalWidth || canvasEl.height !== img.naturalHeight) {
-        canvasEl.width = img.naturalWidth;
-        canvasEl.height = img.naturalHeight;
-      }
-
-      // Draw directly to canvas — zero flicker
-      ctx.drawImage(img, 0, 0);
-
-      if (status !== "connected") {
-        status = "connected";
-      }
-      retryCount = 0;
-
-      // Request next frame immediately
-      if (running) {
-        requestAnimationFrame(loadFrame);
-      }
-    };
-
-    img.onerror = () => {
-      if (!running) return;
-      retryCount++;
-      if (retryCount > 10) {
-        status = "error";
-        errorMsg = "Stream unavailable";
-        running = false;
-      } else {
-        setTimeout(loadFrame, 1000);
-      }
-    };
-
-    // Use sub stream for faster frames in grid
-    img.src = `${GO2RTC}/api/frame.jpeg?src=${encodeURIComponent(streamName)}&t=${Date.now()}`;
+  function handleError() {
+    status = "error";
+    const err = videoEl?.error;
+    errorMsg = err ? `Error ${err.code}: ${err.message || "Cannot play stream"}` : "Stream error";
   }
 
   function cleanup() {
-    running = false;
+    if (videoEl) {
+      videoEl.pause();
+      videoEl.removeAttribute("src");
+      videoEl.load();
+    }
   }
 
   function retry() {
     cleanup();
-    connect();
+    setTimeout(connect, 100);
   }
 
   function handleClick(e: MouseEvent) {
@@ -94,22 +67,27 @@
 </script>
 
 <div class="player-wrapper">
-  <canvas
-    bind:this={canvasEl}
+  <!-- svelte-ignore a11y-media-has-caption -->
+  <video
+    bind:this={videoEl}
+    {muted}
+    autoplay
+    playsinline
+    on:playing={handlePlaying}
+    on:loadeddata={handleLoadedData}
+    on:error={handleError}
     on:click={handleClick}
-    class:clickable={true}
-    class:hidden={status !== "connected"}
-  ></canvas>
+  ></video>
 
   {#if status === "connecting"}
-    <div class="overlay connecting">
+    <div class="overlay">
       <div class="spinner"></div>
       <span>Connecting…</span>
     </div>
   {:else if status === "error"}
     <div class="overlay error">
       <span class="error-icon">&#x26A0;</span>
-      <span class="error-msg">{errorMsg || "Stream error"}</span>
+      <span class="error-msg">{errorMsg}</span>
       <button class="retry-btn" on:click|stopPropagation={retry}>Retry</button>
     </div>
   {/if}
@@ -122,21 +100,14 @@
     height: 100%;
     background: #000;
     overflow: hidden;
-    display: flex;
-    align-items: center;
-    justify-content: center;
   }
 
-  canvas {
+  video {
     width: 100%;
     height: 100%;
     object-fit: contain;
     display: block;
     cursor: pointer;
-  }
-
-  canvas.hidden {
-    visibility: hidden;
   }
 
   .overlay {
