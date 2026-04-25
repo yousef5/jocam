@@ -8,49 +8,54 @@
 
   type Status = "connecting" | "connected" | "error";
 
-  let videoEl: HTMLVideoElement;
+  let imgEl: HTMLImageElement;
   let status: Status = "connecting";
   let errorMsg = "";
 
-  const GO2RTC = "http://localhost:1984";
+  // Local MJPEG server powered by ffmpeg — real-time, 12fps
+  const STREAM_SERVER = "http://127.0.0.1:9080";
 
   function connect() {
     status = "connecting";
     errorMsg = "";
 
-    if (!videoEl) return;
+    if (!imgEl) return;
 
-    // HLS stream — WebKit natively supports HLS playback
-    videoEl.src = `${GO2RTC}/api/stream.m3u8?src=${encodeURIComponent(streamName)}`;
-    videoEl.load();
-    videoEl.play().catch(() => {});
+    // Use sub stream for grid view (lower res, faster)
+    const src = `${STREAM_SERVER}/stream?name=${encodeURIComponent(streamName + "_sub")}`;
+    imgEl.src = src;
+
+    // Timeout after 15s
+    setTimeout(() => {
+      if (status === "connecting") {
+        status = "error";
+        errorMsg = "Connection timeout";
+      }
+    }, 15000);
   }
 
-  function handlePlaying() {
-    status = "connected";
-  }
-
-  function handleLoadedData() {
-    status = "connected";
+  function handleLoad() {
+    if (status !== "connected") {
+      status = "connected";
+    }
   }
 
   function handleError() {
-    status = "error";
-    const err = videoEl?.error;
-    errorMsg = err ? `Error ${err.code}: ${err.message || "Cannot play stream"}` : "Stream error";
+    if (status !== "connected") {
+      status = "error";
+      errorMsg = "Stream unavailable";
+    }
   }
 
   function cleanup() {
-    if (videoEl) {
-      videoEl.pause();
-      videoEl.removeAttribute("src");
-      videoEl.load();
+    if (imgEl) {
+      imgEl.src = "";
     }
   }
 
   function retry() {
     cleanup();
-    setTimeout(connect, 100);
+    connect();
   }
 
   function handleClick(e: MouseEvent) {
@@ -67,17 +72,14 @@
 </script>
 
 <div class="player-wrapper">
-  <!-- svelte-ignore a11y-media-has-caption -->
-  <video
-    bind:this={videoEl}
-    {muted}
-    autoplay
-    playsinline
-    on:playing={handlePlaying}
-    on:loadeddata={handleLoadedData}
+  <img
+    bind:this={imgEl}
+    alt={streamName}
+    on:load={handleLoad}
     on:error={handleError}
     on:click={handleClick}
-  ></video>
+    class:hidden={status !== "connected"}
+  />
 
   {#if status === "connecting"}
     <div class="overlay">
@@ -102,12 +104,16 @@
     overflow: hidden;
   }
 
-  video {
+  img {
     width: 100%;
     height: 100%;
     object-fit: contain;
     display: block;
     cursor: pointer;
+  }
+
+  img.hidden {
+    visibility: hidden;
   }
 
   .overlay {
