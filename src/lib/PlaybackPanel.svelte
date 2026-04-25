@@ -1,10 +1,14 @@
 <script lang="ts">
-  import { searchRecordings, downloadClip } from "./api";
+  import { onDestroy } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { searchRecordings, downloadClip, startPlayback, stopPlayback } from "./api";
   import type { Device, Channel, Recording } from "./types";
   import PlaybackTimeline from "./PlaybackTimeline.svelte";
 
   export let device: Device;
   export let channel: Channel;
+
+  const PLAYBACK_ID = `playback_${device.id}_${channel.number}`;
 
   // --- Search state ---
   function todayStr(): string {
@@ -22,13 +26,15 @@
     searching = true;
     searchError = "";
     recordings = [];
-    currentIndex = -1;
+    stopCurrentPlayback();
     try {
       const start = `${searchDate} ${startTime}:00`;
       const end = `${searchDate} ${endTime}:59`;
       recordings = await searchRecordings(device.id, channel.number, start, end);
-      // Auto-play first recording
-      if (recordings.length > 0) currentIndex = 0;
+      // Auto-play from first recording
+      if (recordings.length > 0) {
+        playFromTime(toSecondsOfDay(recordings[0].start_time));
+      }
     } catch (e: any) {
       searchError = String(e);
     } finally {
@@ -36,143 +42,144 @@
     }
   }
 
-  // --- Player state ---
-  const PLAYBACK_SERVER = "http://127.0.0.1:9081";
+  // --- Playback state ---
+  let imgEl: HTMLImageElement;
+  let playing = false;
+  let playbackError = "";
+  let unlisten: UnlistenFn | null = null;
+  let currentPlaybackSeconds = -1; // seconds of day being played
+  let frameCount = 0;
 
-  let videoEl: HTMLVideoElement;
-  let currentIndex = -1;
-  let isPlaying = false;
-  let currentTime = 0;
-  let duration = 0;
-  let playbackRate = 1;
-  let videoError = "";
+  // Track which recording we're currently in
+  $: currentRecording = (() => {
+    if (currentPlaybackSeconds < 0) return null;
+    for (const rec of recordings) {
+      const s = toSecondsOfDay(rec.start_time);
+      const e = toSecondsOfDay(rec.end_time);
+      if (currentPlaybackSeconds >= s && currentPlaybackSeconds <= e) return rec;
+    }
+    return null;
+  })();
 
-  $: currentRecording = currentIndex >= 0 && currentIndex < recordings.length
-    ? recordings[currentIndex] : null;
+  // Estimate playback position: start time + elapsed frames / 12fps
+  let playbackStartSeconds = -1;
+  let playbackStartedAt = 0;
 
-  // Convert "2026-04-25 10:00:08" → "2026_04_25_10_00_08" for RTSP
-  function toRtspTime(dt: string): string {
-    return dt.replace(/-/g, "_").replace(/ /g, "_").replace(/:/g, "_");
+  function updatePlaybackPosition() {
+    if (!playing || playbackStartSeconds < 0) return;
+    const elapsed = (Date.now() - playbackStartedAt) / 1000;
+    currentPlaybackSeconds = playbackStartSeconds + elapsed;
+    requestAnimationFrame(updatePlaybackPosition);
   }
 
-  $: videoSrc = (() => {
-    if (!currentRecording) return "";
-    const start = toRtspTime(currentRecording.start_time);
-    const end = toRtspTime(currentRecording.end_time);
-    return `${PLAYBACK_SERVER}/playback?device_id=${encodeURIComponent(device.id)}&channel=${channel.number}&start=${start}&end=${end}`;
-  })();
+  async function playFromTime(secondsOfDay: number) {
+    stopCurrentPlayback();
+    playbackError = "";
+    frameCount = 0;
 
-  // Current playback position as seconds-of-day (for timeline indicator)
-  $: playbackPositionSeconds = (() => {
-    if (!currentRecording) return -1;
-    const recStart = toSecondsOfDay(currentRecording.start_time);
-    return recStart + currentTime;
-  })();
+    // Find which recording covers this time (or the next available)
+    let targetStart = secondsOfDay;
+    let targetEnd = -1;
 
-  function playRecordingAtTime(secondsOfDay: number) {
-    // Find which recording contains this time
-    for (let i = 0; i < recordings.length; i++) {
-      const recStart = toSecondsOfDay(recordings[i].start_time);
-      const recEnd = toSecondsOfDay(recordings[i].end_time);
-      if (secondsOfDay >= recStart && secondsOfDay <= recEnd) {
-        const offset = secondsOfDay - recStart;
-        if (currentIndex === i) {
-          // Same recording, just seek
-          if (videoEl) videoEl.currentTime = offset;
-        } else {
-          currentIndex = i;
-          setTimeout(() => {
-            if (videoEl) videoEl.currentTime = offset;
-          }, 300);
+    for (const rec of recordings) {
+      const s = toSecondsOfDay(rec.start_time);
+      const e = toSecondsOfDay(rec.end_time);
+      if (targetStart >= s && targetStart <= e) {
+        targetEnd = e;
+        break;
+      }
+      if (s > targetStart) {
+        // Gap — jump to next recording start
+        targetStart = s;
+        targetEnd = e;
+        break;
+      }
+    }
+
+    // Extend to cover subsequent recordings (play continuously)
+    if (targetEnd > 0) {
+      for (const rec of recordings) {
+        const e = toSecondsOfDay(rec.end_time);
+        if (e > targetEnd) targetEnd = e;
+      }
+    }
+
+    if (targetEnd < 0) return;
+
+    const startStr = secondsToRtspTime(searchDate, targetStart);
+    const endStr = secondsToRtspTime(searchDate, targetEnd);
+
+    playbackStartSeconds = targetStart;
+    playbackStartedAt = Date.now();
+    currentPlaybackSeconds = targetStart;
+
+    try {
+      unlisten = await listen<{ name: string; data: string }>(
+        "stream-frame",
+        (event) => {
+          if (event.payload.name !== PLAYBACK_ID) return;
+          if (imgEl) {
+            imgEl.src = `data:image/jpeg;base64,${event.payload.data}`;
+          }
+          frameCount++;
+          if (!playing && frameCount >= 1) {
+            playing = true;
+            requestAnimationFrame(updatePlaybackPosition);
+          }
         }
-        return;
-      }
-    }
-    // If between recordings, play the nearest next one
-    for (let i = 0; i < recordings.length; i++) {
-      if (toSecondsOfDay(recordings[i].start_time) >= secondsOfDay) {
-        currentIndex = i;
-        return;
-      }
+      );
+
+      await startPlayback(PLAYBACK_ID, device.id, channel.number, startStr, endStr);
+      playing = true;
+      requestAnimationFrame(updatePlaybackPosition);
+    } catch (e: any) {
+      playbackError = String(e);
     }
   }
 
-  function prevRecording() {
-    if (currentIndex > 0) currentIndex--;
+  function stopCurrentPlayback() {
+    playing = false;
+    if (unlisten) {
+      unlisten();
+      unlisten = null;
+    }
+    stopPlayback(PLAYBACK_ID).catch(() => {});
   }
 
-  function nextRecording() {
-    if (currentIndex < recordings.length - 1) currentIndex++;
+  function handleTimelineSeek(e: CustomEvent<number>) {
+    playFromTime(e.detail);
   }
 
-  function togglePlay() {
-    if (!videoEl) return;
-    if (videoEl.paused) videoEl.play().catch(() => {});
-    else videoEl.pause();
+  function handleTimelineSelect(e: CustomEvent<Recording>) {
+    playFromTime(toSecondsOfDay(e.detail.start_time));
   }
 
   function skip(seconds: number) {
-    if (!videoEl) return;
-    const newTime = videoEl.currentTime + seconds;
-    if (newTime < 0 && currentIndex > 0) {
-      // Skip to end of previous recording
-      currentIndex--;
-      return;
-    }
-    if (newTime > (videoEl.duration || 0) && currentIndex < recordings.length - 1) {
-      // Skip to next recording
-      currentIndex++;
-      return;
-    }
-    videoEl.currentTime = Math.max(0, Math.min(videoEl.duration || 0, newTime));
+    if (currentPlaybackSeconds < 0) return;
+    playFromTime(Math.max(0, currentPlaybackSeconds + seconds));
   }
 
-  function setSpeed(rate: number) {
-    playbackRate = rate;
-    if (videoEl) videoEl.playbackRate = rate;
-  }
-
-  function handleTimeUpdate() {
-    if (videoEl) {
-      currentTime = videoEl.currentTime;
-      duration = videoEl.duration || 0;
-      isPlaying = !videoEl.paused;
-    }
-  }
-
-  function handleScrub(e: Event) {
-    const target = e.target as HTMLInputElement;
-    if (videoEl) videoEl.currentTime = parseFloat(target.value);
-  }
-
-  function handlePlay() { isPlaying = true; videoError = ""; }
-  function handlePause() { isPlaying = false; }
-
-  // Auto-advance to next recording when current ends
-  function handleEnded() {
-    if (currentIndex < recordings.length - 1) {
-      currentIndex++;
-    } else {
-      isPlaying = false;
-    }
-  }
-
-  function handleVideoError() {
-    videoError = "Video playback failed — device may be unreachable";
-  }
-
-  function formatDuration(secs: number): string {
-    if (!isFinite(secs) || isNaN(secs)) return "00:00";
-    const m = Math.floor(secs / 60);
-    const s = Math.floor(secs % 60);
-    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  }
-
+  // --- Helpers ---
   function toSecondsOfDay(dt: string): number {
     const normalized = dt.replace(" ", "T");
     const d = new Date(normalized);
     if (isNaN(d.getTime())) return 0;
     return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+  }
+
+  function secondsToRtspTime(date: string, seconds: number): string {
+    const h = Math.floor(seconds / 3600) % 24;
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = Math.floor(seconds % 60);
+    return `${date.replace(/-/g, "_")}_${String(h).padStart(2, "0")}_${String(m).padStart(2, "0")}_${String(s).padStart(2, "0")}`;
+  }
+
+  function formatTime(seconds: number): string {
+    if (seconds < 0) return "--:--:--";
+    const h = Math.floor(seconds / 3600) % 24;
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = Math.floor(seconds % 60);
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
 
   // --- Clip download ---
@@ -186,38 +193,24 @@
 
   async function handleDownloadClip() {
     if (!clipRange) return;
-
-    // Find the recording that contains the clip start
     let targetRec: Recording | null = null;
     for (const rec of recordings) {
-      const recStart = toSecondsOfDay(rec.start_time);
-      const recEnd = toSecondsOfDay(rec.end_time);
-      if (clipRange.startSeconds >= recStart && clipRange.startSeconds <= recEnd) {
+      const s = toSecondsOfDay(rec.start_time);
+      const e = toSecondsOfDay(rec.end_time);
+      if (clipRange.startSeconds >= s && clipRange.startSeconds <= e) {
         targetRec = rec;
         break;
       }
     }
-    if (!targetRec) {
-      downloadError = "No recording covers the clip start time";
-      setTimeout(() => { downloadError = ""; }, 5000);
-      return;
-    }
+    if (!targetRec) return;
 
     downloading = true;
     downloadError = "";
-
     try {
-      const recStartSeconds = toSecondsOfDay(targetRec.start_time);
-      const startOffset = Math.max(0, clipRange.startSeconds - recStartSeconds);
-      const clipDuration = clipRange.endSeconds - clipRange.startSeconds;
-
-      const bytes: number[] = await downloadClip(
-        device.id,
-        targetRec.file_path,
-        startOffset,
-        clipDuration
-      );
-
+      const recStart = toSecondsOfDay(targetRec.start_time);
+      const offset = Math.max(0, clipRange.startSeconds - recStart);
+      const dur = clipRange.endSeconds - clipRange.startSeconds;
+      const bytes: number[] = await downloadClip(device.id, targetRec.file_path, offset, dur);
       const blob = new Blob([new Uint8Array(bytes)], { type: "video/mp4" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -233,22 +226,19 @@
     }
   }
 
-  function handleTimelineSeek(e: CustomEvent<number>) {
-    playRecordingAtTime(e.detail);
-  }
-
   // --- Keyboard shortcuts ---
   function handleKeydown(e: KeyboardEvent) {
     if (e.target instanceof HTMLInputElement) return;
     switch (e.key) {
-      case " ": e.preventDefault(); togglePlay(); break;
       case "ArrowLeft": skip(-10); break;
       case "ArrowRight": skip(10); break;
     }
   }
 
-  let speedMenuOpen = false;
-  const speeds = [0.5, 1, 2, 4];
+  // --- Cleanup ---
+  onDestroy(() => {
+    stopCurrentPlayback();
+  });
 </script>
 
 <svelte:window on:keydown={handleKeydown} />
@@ -271,33 +261,26 @@
     {/if}
   </div>
 
-  <!-- Video player -->
+  <!-- Playback view -->
   <div class="player-area">
-    {#if currentRecording && videoSrc}
-      <!-- svelte-ignore a11y-media-has-caption -->
-      <video
-        bind:this={videoEl}
-        src={videoSrc}
-        autoplay
-        on:timeupdate={handleTimeUpdate}
-        on:play={handlePlay}
-        on:pause={handlePause}
-        on:ended={handleEnded}
-        on:error={handleVideoError}
-        on:loadedmetadata={handleTimeUpdate}
-        class="video-player"
-      ></video>
-    {/if}
-    {#if videoError}
-      <div class="video-error-overlay">
-        <span>{videoError}</span>
-        <button on:click={() => { videoError = ""; currentIndex = currentIndex; }}>Retry</button>
+    <img
+      bind:this={imgEl}
+      alt="Playback"
+      class:hidden={!playing}
+    />
+    {#if playbackError}
+      <div class="overlay error">
+        <span>{playbackError}</span>
+        <button on:click={() => { playbackError = ""; if (currentPlaybackSeconds >= 0) playFromTime(currentPlaybackSeconds); }}>Retry</button>
       </div>
-    {/if}
-    {#if !currentRecording && !videoError}
-      <div class="player-empty">
-        <div class="player-empty-icon">&#x25B6;</div>
-        <p>{recordings.length > 0 ? "Click timeline to play" : "Search for recordings to start"}</p>
+    {:else if !playing}
+      <div class="overlay">
+        {#if recordings.length > 0}
+          <span>Click timeline to play</span>
+        {:else}
+          <div class="empty-icon">&#x25B6;</div>
+          <span>Search for recordings to start</span>
+        {/if}
       </div>
     {/if}
   </div>
@@ -305,57 +288,27 @@
   <!-- Transport controls -->
   <div class="transport">
     <div class="transport-buttons">
-      <button on:click={prevRecording} disabled={currentIndex <= 0} title="Previous segment">&#x23EE;</button>
       <button on:click={() => skip(-30)} title="-30s">-30</button>
       <button on:click={() => skip(-10)} title="-10s">-10</button>
-      <button class="play-btn" on:click={togglePlay} title={isPlaying ? "Pause" : "Play"}>
-        {#if isPlaying}&#x23F8;{:else}&#x25B6;{/if}
+      <button on:click={() => { if (playing) stopCurrentPlayback(); else if (currentPlaybackSeconds >= 0) playFromTime(currentPlaybackSeconds); }} title={playing ? "Stop" : "Play"} class="play-btn">
+        {#if playing}&#x23F9;{:else}&#x25B6;{/if}
       </button>
       <button on:click={() => skip(10)} title="+10s">+10</button>
       <button on:click={() => skip(30)} title="+30s">+30</button>
-      <button on:click={nextRecording} disabled={currentIndex >= recordings.length - 1} title="Next segment">&#x23ED;</button>
-
-      <div class="speed-wrapper">
-        <button class="speed-btn" on:click={() => { speedMenuOpen = !speedMenuOpen; }}>
-          {playbackRate}x
-        </button>
-        {#if speedMenuOpen}
-          <div class="speed-menu">
-            {#each speeds as s}
-              <button
-                class:active={playbackRate === s}
-                on:click={() => { setSpeed(s); speedMenuOpen = false; }}
-              >{s}x</button>
-            {/each}
-          </div>
-        {/if}
-      </div>
     </div>
 
-    <!-- Scrub bar -->
-    <div class="scrub-row">
-      <input
-        type="range"
-        class="scrub-bar"
-        min="0"
-        max={duration || 1}
-        step="0.1"
-        value={currentTime}
-        on:input={handleScrub}
-      />
-      <span class="time-display">
-        {formatDuration(currentTime)} / {formatDuration(duration)}
-      </span>
+    <div class="time-display">
+      {formatTime(currentPlaybackSeconds)}
     </div>
   </div>
 
-  <!-- Timeline with clip -->
+  <!-- Timeline -->
   <div class="timeline-section">
     <PlaybackTimeline
       {recordings}
       {currentRecording}
-      {playbackPositionSeconds}
-      on:select={(e) => playRecordingAtTime(toSecondsOfDay(e.detail.start_time))}
+      playbackPositionSeconds={currentPlaybackSeconds}
+      on:select={handleTimelineSelect}
       on:clip={handleClipChange}
       on:seek={handleTimelineSeek}
     />
@@ -403,20 +356,9 @@
     width: auto;
   }
 
-  .time-sep {
-    color: var(--text-muted);
-    font-size: 12px;
-  }
-
-  .result-count {
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .search-error {
-    font-size: 11px;
-    color: var(--danger);
-  }
+  .time-sep { color: var(--text-muted); font-size: 12px; }
+  .result-count { font-size: 11px; color: var(--text-muted); }
+  .search-error { font-size: 11px; color: var(--danger); }
 
   .player-area {
     flex: 1;
@@ -426,16 +368,21 @@
     min-height: 0;
     background: #000;
     position: relative;
+    overflow: hidden;
   }
 
-  .video-player {
+  .player-area img {
     width: 100%;
     height: 100%;
     object-fit: contain;
     display: block;
   }
 
-  .video-error-overlay {
+  .player-area img.hidden {
+    visibility: hidden;
+  }
+
+  .overlay {
     position: absolute;
     inset: 0;
     display: flex;
@@ -443,40 +390,32 @@
     align-items: center;
     justify-content: center;
     gap: 10px;
-    background: rgba(0, 0, 0, 0.85);
-    color: var(--danger);
+    background: rgba(0, 0, 0, 0.8);
+    color: var(--text-secondary);
     font-size: 13px;
   }
 
-  .video-error-overlay button {
+  .overlay.error {
+    color: var(--danger);
+  }
+
+  .overlay button {
     padding: 6px 16px;
     font-size: 12px;
     background: var(--bg-surface);
     color: var(--text-primary);
   }
 
-  .player-empty {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-    color: var(--text-muted);
-  }
-
-  .player-empty-icon {
-    font-size: 40px;
-    opacity: 0.3;
-  }
-
-  .player-empty p {
-    font-size: 13px;
-  }
+  .empty-icon { font-size: 40px; opacity: 0.3; }
 
   .transport {
     flex-shrink: 0;
     padding: 6px 12px;
     background: var(--bg-secondary);
     border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 12px;
   }
 
   .transport-buttons {
@@ -484,7 +423,6 @@
     align-items: center;
     justify-content: center;
     gap: 4px;
-    margin-bottom: 6px;
   }
 
   .transport-buttons button {
@@ -495,91 +433,17 @@
     min-width: 36px;
   }
 
-  .transport-buttons button:disabled {
-    opacity: 0.3;
-    cursor: default;
-  }
-
   .play-btn {
     font-size: 16px !important;
     min-width: 44px !important;
     padding: 4px 14px !important;
   }
 
-  .speed-wrapper {
-    position: relative;
-    margin-left: 8px;
-  }
-
-  .speed-btn {
-    font-size: 11px !important;
-    padding: 4px 8px !important;
-    min-width: 40px !important;
-    color: var(--accent) !important;
-  }
-
-  .speed-menu {
-    position: absolute;
-    bottom: 100%;
-    left: 50%;
-    transform: translateX(-50%);
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 4px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    z-index: 10;
-    margin-bottom: 4px;
-  }
-
-  .speed-menu button {
-    padding: 4px 12px !important;
-    font-size: 11px !important;
-    min-width: unset !important;
-    white-space: nowrap;
-  }
-
-  .speed-menu button.active {
-    background: var(--accent) !important;
-    color: #111 !important;
-  }
-
-  .scrub-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .scrub-bar {
-    flex: 1;
-    height: 4px;
-    -webkit-appearance: none;
-    appearance: none;
-    background: var(--border);
-    border-radius: 2px;
-    outline: none;
-    cursor: pointer;
-  }
-
-  .scrub-bar::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
-    background: var(--accent);
-    cursor: pointer;
-  }
-
   .time-display {
-    font-size: 11px;
-    color: var(--text-secondary);
+    font-size: 12px;
+    color: var(--accent);
     font-variant-numeric: tabular-nums;
     font-family: "JetBrains Mono", monospace;
-    white-space: nowrap;
-    min-width: 90px;
-    text-align: right;
   }
 
   .timeline-section {
@@ -606,17 +470,7 @@
     border-radius: var(--radius-sm);
   }
 
-  .download-btn:hover {
-    filter: brightness(1.1);
-  }
-
-  .download-btn:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
-  .download-error {
-    font-size: 11px;
-    color: var(--danger);
-  }
+  .download-btn:hover { filter: brightness(1.1); }
+  .download-btn:disabled { opacity: 0.5; cursor: default; }
+  .download-error { font-size: 11px; color: var(--danger); }
 </style>

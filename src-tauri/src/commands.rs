@@ -137,6 +137,24 @@ pub fn cmd_stop_stream(stream_name: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn cmd_start_playback(
+    app: tauri::AppHandle,
+    playback_id: String,
+    device_id: String,
+    channel: u32,
+    start_time: String,
+    end_time: String,
+) -> Result<(), String> {
+    stream_server::start_playback(&app, &playback_id, &device_id, channel, &start_time, &end_time)
+}
+
+#[tauri::command]
+pub fn cmd_stop_playback(playback_id: String) -> Result<(), String> {
+    stream_server::stop_stream(&playback_id);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn cmd_download_clip(
     device_id: String,
     file_path: String,

@@ -126,6 +126,107 @@ pub fn start_stream(app: &AppHandle, stream_name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Start RTSP playback of a recording, emitting JPEG frames as events.
+/// Uses the same mechanism as live streaming but with a playback RTSP URL.
+pub fn start_playback(
+    app: &AppHandle,
+    playback_id: &str,
+    device_id: &str,
+    channel: u32,
+    start_time: &str, // "2026_04_25_10_00_00"
+    end_time: &str,
+) -> Result<(), String> {
+    // Stop existing playback with this ID
+    stop_stream(playback_id);
+
+    let dev = device::get_device(device_id).ok_or("Device not found")?;
+    let encoded_pass = urlencoding::encode(&dev.password);
+    let rtsp_url = format!(
+        "rtsp://{}:{}@{}:554/cam/playback?channel={}&starttime={}&endtime={}",
+        dev.username, encoded_pass, dev.ip, channel, start_time, end_time
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let name = playback_id.to_string();
+    let app_clone = app.clone();
+
+    std::thread::spawn(move || {
+        let mut child = match Command::new("ffmpeg")
+            .args([
+                "-rtsp_transport",
+                "tcp",
+                "-i",
+                &rtsp_url,
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "5",
+                "-r",
+                "12",
+                "-an",
+                "-",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("ffmpeg playback spawn failed for {}: {}", name, e);
+                return;
+            }
+        };
+
+        let mut stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => return,
+        };
+
+        let mut buffer: Vec<u8> = Vec::with_capacity(256 * 1024);
+        let mut read_buf = [0u8; 65536];
+
+        while !stop_clone.load(Ordering::Relaxed) {
+            match stdout.read(&mut read_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buffer.extend_from_slice(&read_buf[..n]);
+
+                    if let Some(frame) = extract_last_jpeg(&mut buffer) {
+                        let b64 = STANDARD.encode(&frame);
+                        let _ = app_clone.emit(
+                            "stream-frame",
+                            FrameEvent {
+                                name: name.clone(),
+                                data: b64,
+                            },
+                        );
+                    }
+
+                    if buffer.len() > 512 * 1024 {
+                        buffer.clear();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        STREAMS.lock().unwrap().remove(&name);
+    });
+
+    STREAMS
+        .lock()
+        .unwrap()
+        .insert(playback_id.to_string(), ActiveStream { stop });
+
+    Ok(())
+}
+
 /// Stop an active stream.
 pub fn stop_stream(stream_name: &str) {
     if let Some(s) = STREAMS.lock().unwrap().remove(stream_name) {
