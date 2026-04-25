@@ -1,19 +1,31 @@
-pub mod device;
-pub mod xml_import;
-pub mod go2rtc;
+pub mod commands;
 pub mod dahua;
+pub mod device;
+pub mod go2rtc;
+pub mod xml_import;
 
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
+use commands::*;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![greet])
+        .invoke_handler(tauri::generate_handler![
+            get_devices,
+            cmd_add_device,
+            cmd_update_device,
+            cmd_delete_device,
+            cmd_test_connection,
+            cmd_detect_channels,
+            cmd_import_xml,
+            cmd_get_go2rtc_status,
+            cmd_restart_go2rtc,
+            cmd_start_go2rtc,
+            cmd_ptz_control,
+            cmd_ptz_stop,
+            cmd_snapshot,
+            cmd_search_recordings,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
