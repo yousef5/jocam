@@ -82,37 +82,77 @@ fn handle_request(mut tcp: std::net::TcpStream) {
         dev.username, encoded_pass, dev.ip, encoded_path
     );
 
-    // Spawn ffmpeg to fetch from device (with digest auth) and transcode to streamable MP4
-    let mut child = match Command::new("ffmpeg")
-        .args([
-            "-rtsp_transport",
-            "tcp",
-            "-i",
-            &source_url,
-            "-c:v",
-            "copy",
-            "-c:a",
-            "copy",
-            "-f",
-            "mp4",
-            "-movflags",
-            "+frag_keyframe+empty_moov",
-            "pipe:1",
-        ])
+    // Try copy first (fast), fall back to transcode if copy fails
+    if let Some(child) = try_ffmpeg(&source_url, true) {
+        stream_response(&mut tcp, child);
+    } else if let Some(child) = try_ffmpeg(&source_url, false) {
+        stream_response(&mut tcp, child);
+    } else {
+        let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+        let _ = tcp.write_all(resp.as_bytes());
+    }
+}
+
+fn try_ffmpeg(source_url: &str, copy_mode: bool) -> Option<std::process::Child> {
+    let mut args = vec![
+        "-y".to_string(),
+        "-analyzeduration".to_string(),
+        "10000000".to_string(),
+        "-probesize".to_string(),
+        "10000000".to_string(),
+        "-i".to_string(),
+        source_url.to_string(),
+    ];
+
+    if copy_mode {
+        // Copy video, transcode audio to AAC (Dahua often uses G.711 which browsers can't play)
+        args.extend_from_slice(&[
+            "-c:v".to_string(),
+            "copy".to_string(),
+            "-c:a".to_string(),
+            "aac".to_string(),
+        ]);
+    } else {
+        // Full transcode for maximum compatibility
+        args.extend_from_slice(&[
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-preset".to_string(),
+            "ultrafast".to_string(),
+            "-crf".to_string(),
+            "23".to_string(),
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            "128k".to_string(),
+        ]);
+    }
+
+    args.extend_from_slice(&[
+        "-f".to_string(),
+        "mp4".to_string(),
+        "-movflags".to_string(),
+        "+frag_keyframe+empty_moov".to_string(),
+        "-an".to_string(), // skip audio for now — Dahua audio codecs are problematic
+        "pipe:1".to_string(),
+    ]);
+
+    match Command::new("ffmpeg")
+        .args(&args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .stdin(Stdio::null())
         .spawn()
     {
-        Ok(c) => c,
+        Ok(child) => Some(child),
         Err(e) => {
             eprintln!("ffmpeg playback spawn failed: {}", e);
-            let resp = "HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n";
-            let _ = tcp.write_all(resp.as_bytes());
-            return;
+            None
         }
-    };
+    }
+}
 
+fn stream_response(tcp: &mut std::net::TcpStream, mut child: std::process::Child) {
     let headers = "HTTP/1.1 200 OK\r\n\
         Content-Type: video/mp4\r\n\
         Cache-Control: no-cache\r\n\

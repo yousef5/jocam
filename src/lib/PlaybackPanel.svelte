@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
   import { searchRecordings, downloadClip } from "./api";
   import type { Device, Channel, Recording } from "./types";
   import PlaybackTimeline from "./PlaybackTimeline.svelte";
@@ -28,6 +27,8 @@
       const start = `${searchDate} ${startTime}:00`;
       const end = `${searchDate} ${endTime}:59`;
       recordings = await searchRecordings(device.id, channel.number, start, end);
+      // Auto-play first recording
+      if (recordings.length > 0) currentIndex = 0;
     } catch (e: any) {
       searchError = String(e);
     } finally {
@@ -36,17 +37,18 @@
   }
 
   // --- Player state ---
+  const PLAYBACK_SERVER = "http://127.0.0.1:9081";
+
   let videoEl: HTMLVideoElement;
   let currentIndex = -1;
   let isPlaying = false;
   let currentTime = 0;
   let duration = 0;
   let playbackRate = 1;
+  let videoError = "";
 
   $: currentRecording = currentIndex >= 0 && currentIndex < recordings.length
     ? recordings[currentIndex] : null;
-
-  const PLAYBACK_SERVER = "http://127.0.0.1:9081";
 
   $: videoSrc = (() => {
     if (!currentRecording) return "";
@@ -62,9 +64,32 @@
     return recStart + currentTime;
   })();
 
-  function playRecording(rec: Recording) {
-    const idx = recordings.indexOf(rec);
-    if (idx >= 0) currentIndex = idx;
+  function playRecordingAtTime(secondsOfDay: number) {
+    // Find which recording contains this time
+    for (let i = 0; i < recordings.length; i++) {
+      const recStart = toSecondsOfDay(recordings[i].start_time);
+      const recEnd = toSecondsOfDay(recordings[i].end_time);
+      if (secondsOfDay >= recStart && secondsOfDay <= recEnd) {
+        const offset = secondsOfDay - recStart;
+        if (currentIndex === i) {
+          // Same recording, just seek
+          if (videoEl) videoEl.currentTime = offset;
+        } else {
+          currentIndex = i;
+          setTimeout(() => {
+            if (videoEl) videoEl.currentTime = offset;
+          }, 300);
+        }
+        return;
+      }
+    }
+    // If between recordings, play the nearest next one
+    for (let i = 0; i < recordings.length; i++) {
+      if (toSecondsOfDay(recordings[i].start_time) >= secondsOfDay) {
+        currentIndex = i;
+        return;
+      }
+    }
   }
 
   function prevRecording() {
@@ -77,13 +102,24 @@
 
   function togglePlay() {
     if (!videoEl) return;
-    if (videoEl.paused) videoEl.play();
+    if (videoEl.paused) videoEl.play().catch(() => {});
     else videoEl.pause();
   }
 
   function skip(seconds: number) {
     if (!videoEl) return;
-    videoEl.currentTime = Math.max(0, Math.min(videoEl.duration || 0, videoEl.currentTime + seconds));
+    const newTime = videoEl.currentTime + seconds;
+    if (newTime < 0 && currentIndex > 0) {
+      // Skip to end of previous recording
+      currentIndex--;
+      return;
+    }
+    if (newTime > (videoEl.duration || 0) && currentIndex < recordings.length - 1) {
+      // Skip to next recording
+      currentIndex++;
+      return;
+    }
+    videoEl.currentTime = Math.max(0, Math.min(videoEl.duration || 0, newTime));
   }
 
   function setSpeed(rate: number) {
@@ -104,14 +140,34 @@
     if (videoEl) videoEl.currentTime = parseFloat(target.value);
   }
 
-  function handlePlay() { isPlaying = true; }
+  function handlePlay() { isPlaying = true; videoError = ""; }
   function handlePause() { isPlaying = false; }
+
+  // Auto-advance to next recording when current ends
+  function handleEnded() {
+    if (currentIndex < recordings.length - 1) {
+      currentIndex++;
+    } else {
+      isPlaying = false;
+    }
+  }
+
+  function handleVideoError() {
+    videoError = "Video playback failed — device may be unreachable";
+  }
 
   function formatDuration(secs: number): string {
     if (!isFinite(secs) || isNaN(secs)) return "00:00";
     const m = Math.floor(secs / 60);
     const s = Math.floor(secs % 60);
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  function toSecondsOfDay(dt: string): number {
+    const normalized = dt.replace(" ", "T");
+    const d = new Date(normalized);
+    if (isNaN(d.getTime())) return 0;
+    return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
   }
 
   // --- Clip download ---
@@ -123,39 +179,36 @@
     clipRange = e.detail;
   }
 
-  function handleTimelineSeek(e: CustomEvent<number>) {
-    const targetSecondsOfDay = e.detail;
-    // Find which recording contains this time
-    for (let i = 0; i < recordings.length; i++) {
-      const recStart = toSecondsOfDay(recordings[i].start_time);
-      const recEnd = toSecondsOfDay(recordings[i].end_time);
-      if (targetSecondsOfDay >= recStart && targetSecondsOfDay <= recEnd) {
-        currentIndex = i;
-        // Wait for video to load, then seek within it
-        const offset = targetSecondsOfDay - recStart;
-        setTimeout(() => {
-          if (videoEl) videoEl.currentTime = offset;
-        }, 200);
-        return;
+  async function handleDownloadClip() {
+    if (!clipRange) return;
+
+    // Find the recording that contains the clip start
+    let targetRec: Recording | null = null;
+    for (const rec of recordings) {
+      const recStart = toSecondsOfDay(rec.start_time);
+      const recEnd = toSecondsOfDay(rec.end_time);
+      if (clipRange.startSeconds >= recStart && clipRange.startSeconds <= recEnd) {
+        targetRec = rec;
+        break;
       }
     }
-  }
+    if (!targetRec) {
+      downloadError = "No recording covers the clip start time";
+      setTimeout(() => { downloadError = ""; }, 5000);
+      return;
+    }
 
-  async function handleDownloadClip() {
-    if (!clipRange || !currentRecording) return;
     downloading = true;
     downloadError = "";
 
-    // Find all recordings that overlap the clip range
-    // For simplicity, download from the current recording with offset
     try {
-      const recStartSeconds = toSecondsOfDay(currentRecording.start_time);
+      const recStartSeconds = toSecondsOfDay(targetRec.start_time);
       const startOffset = Math.max(0, clipRange.startSeconds - recStartSeconds);
       const clipDuration = clipRange.endSeconds - clipRange.startSeconds;
 
       const bytes: number[] = await downloadClip(
         device.id,
-        currentRecording.file_path,
+        targetRec.file_path,
         startOffset,
         clipDuration
       );
@@ -175,11 +228,8 @@
     }
   }
 
-  function toSecondsOfDay(dt: string): number {
-    const normalized = dt.replace(" ", "T");
-    const d = new Date(normalized);
-    if (isNaN(d.getTime())) return 0;
-    return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+  function handleTimelineSeek(e: CustomEvent<number>) {
+    playRecordingAtTime(e.detail);
   }
 
   // --- Keyboard shortcuts ---
@@ -192,7 +242,6 @@
     }
   }
 
-  // --- Cleanup ---
   let speedMenuOpen = false;
   const speeds = [0.5, 1, 2, 4];
 </script>
@@ -228,13 +277,21 @@
         on:timeupdate={handleTimeUpdate}
         on:play={handlePlay}
         on:pause={handlePause}
+        on:ended={handleEnded}
+        on:error={handleVideoError}
         on:loadedmetadata={handleTimeUpdate}
         class="video-player"
       ></video>
+      {#if videoError}
+        <div class="video-error-overlay">
+          <span>{videoError}</span>
+          <button on:click={() => { videoError = ""; if (videoEl) videoEl.load(); }}>Retry</button>
+        </div>
+      {/if}
     {:else}
       <div class="player-empty">
         <div class="player-empty-icon">&#x25B6;</div>
-        <p>{recordings.length > 0 ? "Click a recording to play" : "Search for recordings to start"}</p>
+        <p>{recordings.length > 0 ? "Click timeline to play" : "Search for recordings to start"}</p>
       </div>
     {/if}
   </div>
@@ -242,7 +299,7 @@
   <!-- Transport controls -->
   <div class="transport">
     <div class="transport-buttons">
-      <button on:click={prevRecording} disabled={currentIndex <= 0} title="Previous recording">&#x23EE;</button>
+      <button on:click={prevRecording} disabled={currentIndex <= 0} title="Previous segment">&#x23EE;</button>
       <button on:click={() => skip(-30)} title="-30s">-30</button>
       <button on:click={() => skip(-10)} title="-10s">-10</button>
       <button class="play-btn" on:click={togglePlay} title={isPlaying ? "Pause" : "Play"}>
@@ -250,9 +307,8 @@
       </button>
       <button on:click={() => skip(10)} title="+10s">+10</button>
       <button on:click={() => skip(30)} title="+30s">+30</button>
-      <button on:click={nextRecording} disabled={currentIndex >= recordings.length - 1} title="Next recording">&#x23ED;</button>
+      <button on:click={nextRecording} disabled={currentIndex >= recordings.length - 1} title="Next segment">&#x23ED;</button>
 
-      <!-- Speed selector -->
       <div class="speed-wrapper">
         <button class="speed-btn" on:click={() => { speedMenuOpen = !speedMenuOpen; }}>
           {playbackRate}x
@@ -293,7 +349,7 @@
       {recordings}
       {currentRecording}
       {playbackPositionSeconds}
-      on:select={(e) => playRecording(e.detail)}
+      on:select={(e) => playRecordingAtTime(toSecondsOfDay(e.detail.start_time))}
       on:clip={handleClipChange}
       on:seek={handleTimelineSeek}
     />
@@ -305,7 +361,7 @@
         <button
           class="download-btn"
           on:click={handleDownloadClip}
-          disabled={downloading || !currentRecording}
+          disabled={downloading}
         >
           {#if downloading}Downloading...{:else}&#x2913; Download Clip{/if}
         </button>
@@ -323,7 +379,6 @@
     background: #000;
   }
 
-  /* Search bar */
   .search-bar {
     display: flex;
     align-items: center;
@@ -357,7 +412,6 @@
     color: var(--danger);
   }
 
-  /* Player */
   .player-area {
     flex: 1;
     display: flex;
@@ -365,6 +419,7 @@
     justify-content: center;
     min-height: 0;
     background: #000;
+    position: relative;
   }
 
   .video-player {
@@ -372,6 +427,26 @@
     height: 100%;
     object-fit: contain;
     display: block;
+  }
+
+  .video-error-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    background: rgba(0, 0, 0, 0.85);
+    color: var(--danger);
+    font-size: 13px;
+  }
+
+  .video-error-overlay button {
+    padding: 6px 16px;
+    font-size: 12px;
+    background: var(--bg-surface);
+    color: var(--text-primary);
   }
 
   .player-empty {
@@ -391,7 +466,6 @@
     font-size: 13px;
   }
 
-  /* Transport controls */
   .transport {
     flex-shrink: 0;
     padding: 6px 12px;
@@ -426,7 +500,6 @@
     padding: 4px 14px !important;
   }
 
-  /* Speed */
   .speed-wrapper {
     position: relative;
     margin-left: 8px;
@@ -467,7 +540,6 @@
     color: #111 !important;
   }
 
-  /* Scrub bar */
   .scrub-row {
     display: flex;
     align-items: center;
@@ -504,7 +576,6 @@
     text-align: right;
   }
 
-  /* Timeline section */
   .timeline-section {
     flex-shrink: 0;
     padding: 6px 12px 8px;
