@@ -1,18 +1,20 @@
 <script lang="ts">
-  import { pagedStreams, gridLayout, currentPage, totalPages, devices, selectedDeviceFilter, gridSize } from "./stores";
+  import { pagedStreams, gridLayout, currentPage, totalPages, gridSize } from "./stores";
+  import { GRID_CONFIGS } from "./types";
   import type { GridLayout, CameraStream } from "./types";
   import CameraTile from "./CameraTile.svelte";
   import FullscreenView from "./FullscreenView.svelte";
+  import DeviceTree from "./DeviceTree.svelte";
   import { snapshot } from "./api";
 
-  const layouts: GridLayout[] = ["2x2", "3x3", "4x4"];
+  const gridSizes: GridLayout[] = [1, 2, 4, 8, 16, 32];
 
   let fullscreenStream: CameraStream | null = null;
 
-  $: cols = parseInt($gridLayout.split("x")[0]);
+  $: config = GRID_CONFIGS[$gridLayout];
 
-  function setLayout(l: GridLayout) {
-    $gridLayout = l;
+  function setLayout(size: GridLayout) {
+    $gridLayout = size;
     $currentPage = 0;
   }
 
@@ -49,81 +51,62 @@
 </script>
 
 <div class="live-view">
-  <!-- Toolbar -->
-  <div class="toolbar">
-    <!-- Layout selector -->
-    <div class="toolbar-group">
-      {#each layouts as l}
-        <button
-          class="layout-btn"
-          class:active={$gridLayout === l}
-          on:click={() => setLayout(l)}
-          title="{l} grid"
-        >
-          {l}
-        </button>
-      {/each}
-    </div>
+  <!-- Device tree sidebar -->
+  <DeviceTree on:fullscreen={(e) => handleFullscreen(e.detail)} />
 
-    <!-- Device filter -->
-    <div class="toolbar-group">
-      <select
-        value={$selectedDeviceFilter ?? ""}
-        on:change={(e) => {
-          const v = e.currentTarget.value;
-          $selectedDeviceFilter = v === "" ? null : v;
-          $currentPage = 0;
-        }}
-      >
-        <option value="">All Devices</option>
-        {#each $devices as dev}
-          <option value={dev.id}>{dev.name}</option>
+  <!-- Main grid area -->
+  <div class="grid-area">
+    <!-- Toolbar -->
+    <div class="toolbar">
+      <div class="toolbar-group">
+        {#each gridSizes as size}
+          <button
+            class="layout-btn"
+            class:active={$gridLayout === size}
+            on:click={() => setLayout(size)}
+            title="{size} cameras"
+          >
+            {size}
+          </button>
         {/each}
-      </select>
+      </div>
+
+      <div class="spacer"></div>
+
+      <div class="toolbar-group">
+        <button on:click={prevPage} disabled={$currentPage === 0} title="Previous page">&#x276E;</button>
+        <span class="page-info">{$currentPage + 1} / {$totalPages}</span>
+        <button on:click={nextPage} disabled={$currentPage >= $totalPages - 1} title="Next page">&#x276F;</button>
+      </div>
     </div>
 
-    <!-- Spacer -->
-    <div class="spacer"></div>
-
-    <!-- Camera count -->
-    <span class="cam-count">{$pagedStreams.length} / {$gridSize} cameras</span>
-
-    <!-- Page navigation -->
-    <div class="toolbar-group">
-      <button on:click={prevPage} disabled={$currentPage === 0} title="Previous page">&#x276E;</button>
-      <span class="page-info">{$currentPage + 1} / {$totalPages}</span>
-      <button on:click={nextPage} disabled={$currentPage >= $totalPages - 1} title="Next page">&#x276F;</button>
-    </div>
+    <!-- Grid -->
+    {#if $pagedStreams.length === 0}
+      <div class="empty-state">
+        <div class="empty-icon">&#x1F4F9;</div>
+        <p>No channels selected.</p>
+        <p class="empty-sub">Check channels in the device tree to start viewing.</p>
+      </div>
+    {:else}
+      <div
+        class="grid"
+        style="grid-template-columns: repeat({config.cols}, 1fr); grid-template-rows: repeat({config.rows}, 1fr);"
+      >
+        {#each $pagedStreams as stream (stream.streamName)}
+          <CameraTile
+            {stream}
+            on:fullscreen={(e) => handleFullscreen(e.detail)}
+            on:snapshot={(e) => handleSnapshot(e.detail)}
+          />
+        {/each}
+        {#each { length: $gridSize - $pagedStreams.length } as _}
+          <div class="empty-cell" aria-hidden="true"></div>
+        {/each}
+      </div>
+    {/if}
   </div>
-
-  <!-- Grid -->
-  {#if $pagedStreams.length === 0}
-    <div class="empty-state">
-      <div class="empty-icon">&#x1F4F9;</div>
-      <p>No cameras available.</p>
-      <p class="empty-sub">Add devices and detect channels first.</p>
-    </div>
-  {:else}
-    <div
-      class="grid"
-      style="grid-template-columns: repeat({cols}, 1fr); grid-template-rows: repeat({cols}, 1fr);"
-    >
-      {#each $pagedStreams as stream (stream.streamName)}
-        <CameraTile
-          {stream}
-          on:fullscreen={(e) => handleFullscreen(e.detail)}
-          on:snapshot={(e) => handleSnapshot(e.detail)}
-        />
-      {/each}
-      <!-- Fill remaining cells with empty placeholders -->
-      {#each { length: $gridSize - $pagedStreams.length } as _, i}
-        <div class="empty-cell" aria-hidden="true"></div>
-      {/each}
-    </div>
-  {/if}
 </div>
 
-<!-- Fullscreen overlay (portal-like, rendered at this level) -->
 {#if fullscreenStream}
   <FullscreenView stream={fullscreenStream} on:close={closeFullscreen} />
 {/if}
@@ -131,14 +114,18 @@
 <style>
   .live-view {
     display: flex;
-    flex-direction: column;
     height: 100%;
     width: 100%;
-    gap: 0;
     overflow: hidden;
   }
 
-  /* Toolbar */
+  .grid-area {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
   .toolbar {
     display: flex;
     align-items: center;
@@ -155,9 +142,7 @@
     gap: 4px;
   }
 
-  .spacer {
-    flex: 1;
-  }
+  .spacer { flex: 1; }
 
   .layout-btn {
     padding: 5px 10px;
@@ -165,18 +150,14 @@
     background: var(--bg-surface);
     border-radius: var(--radius-sm);
     color: var(--text-secondary);
+    min-width: 32px;
+    text-align: center;
   }
 
   .layout-btn.active {
     background: var(--accent);
     color: #111;
     font-weight: 600;
-  }
-
-  .cam-count {
-    font-size: 12px;
-    color: var(--text-muted);
-    white-space: nowrap;
   }
 
   .page-info {
@@ -186,7 +167,6 @@
     text-align: center;
   }
 
-  /* Grid */
   .grid {
     flex: 1;
     display: grid;
@@ -202,7 +182,6 @@
     border: 1px dashed var(--border);
   }
 
-  /* Empty state */
   .empty-state {
     flex: 1;
     display: flex;
@@ -213,18 +192,9 @@
     gap: 8px;
   }
 
-  .empty-icon {
-    font-size: 48px;
-    margin-bottom: 8px;
-  }
+  .empty-icon { font-size: 48px; margin-bottom: 8px; }
 
-  .empty-state p {
-    font-size: 15px;
-    color: var(--text-secondary);
-  }
+  .empty-state p { font-size: 15px; color: var(--text-secondary); }
 
-  .empty-sub {
-    font-size: 13px !important;
-    color: var(--text-muted) !important;
-  }
+  .empty-sub { font-size: 13px !important; color: var(--text-muted) !important; }
 </style>
