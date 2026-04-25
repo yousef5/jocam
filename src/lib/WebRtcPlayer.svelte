@@ -11,51 +11,52 @@
   let imgEl: HTMLImageElement;
   let status: Status = "connecting";
   let errorMsg = "";
-  let running = false;
-  let retryCount = 0;
+  let timeout: ReturnType<typeof setTimeout> | null = null;
 
   const GO2RTC = "http://localhost:1984";
 
   function connect() {
     status = "connecting";
     errorMsg = "";
-    retryCount = 0;
-    running = true;
-    loadFrame();
-  }
 
-  function loadFrame() {
-    if (!imgEl || !running) return;
-    imgEl.src = `${GO2RTC}/api/frame.jpeg?src=${encodeURIComponent(streamName)}&t=${Date.now()}`;
+    if (!imgEl) return;
+
+    // MJPEG stream - continuous real-time frames via multipart HTTP
+    imgEl.src = `${GO2RTC}/api/stream.mjpeg?src=${encodeURIComponent(streamName)}`;
+
+    // If no load event after 15s, show error
+    timeout = setTimeout(() => {
+      if (status === "connecting") {
+        status = "error";
+        errorMsg = "Connection timeout";
+      }
+    }, 15000);
   }
 
   function handleLoad() {
     if (status !== "connected") {
       status = "connected";
-    }
-    retryCount = 0;
-    // Wait a short delay then load next frame (sequential, not overlapping)
-    if (running) {
-      setTimeout(loadFrame, 100);
-    }
-  }
-
-  function handleError() {
-    retryCount++;
-    if (retryCount > 5) {
-      status = "error";
-      errorMsg = "Stream unavailable";
-      running = false;
-    } else {
-      // Retry after a delay
-      if (running) {
-        setTimeout(loadFrame, 2000);
+      if (timeout) {
+        clearTimeout(timeout);
+        timeout = null;
       }
     }
   }
 
+  function handleError() {
+    status = "error";
+    errorMsg = "Stream unavailable";
+    if (timeout) {
+      clearTimeout(timeout);
+      timeout = null;
+    }
+  }
+
   function cleanup() {
-    running = false;
+    if (timeout) {
+      clearTimeout(timeout);
+      timeout = null;
+    }
     if (imgEl) {
       imgEl.src = "";
     }
