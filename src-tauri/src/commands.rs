@@ -32,7 +32,7 @@ pub fn cmd_delete_device(id: String) -> Result<bool, String> {
 #[tauri::command]
 pub async fn cmd_test_connection(
     ip: String,
-    port: u16,
+    _port: u16,
     username: String,
     password: String,
 ) -> Result<ConnectionResult, String> {

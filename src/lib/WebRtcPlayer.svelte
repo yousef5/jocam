@@ -8,144 +8,71 @@
 
   type Status = "connecting" | "connected" | "error";
 
-  let videoEl: HTMLVideoElement;
+  let canvasEl: HTMLCanvasElement;
   let status: Status = "connecting";
   let errorMsg = "";
-  let ws: WebSocket | null = null;
-  let ms: MediaSource | null = null;
-  let sb: SourceBuffer | null = null;
-  let queue: ArrayBuffer[] = [];
+  let running = false;
+  let retryCount = 0;
+  let ctx: CanvasRenderingContext2D | null = null;
 
-  const GO2RTC = "localhost:1984";
+  const GO2RTC = "http://localhost:1984";
 
   function connect() {
     status = "connecting";
     errorMsg = "";
-    cleanup();
-
-    // Check if MSE is available
-    if (typeof MediaSource === "undefined") {
-      status = "error";
-      errorMsg = "MediaSource not supported in this webview";
-      return;
-    }
-
-    try {
-      ws = new WebSocket(`ws://${GO2RTC}/api/ws?src=${encodeURIComponent(streamName)}`);
-      ws.binaryType = "arraybuffer";
-
-      ws.onopen = () => {
-        // Request MP4 via MSE
-        ws!.send(JSON.stringify({ type: "mse" }));
-      };
-
-      ws.onmessage = (ev) => {
-        if (typeof ev.data === "string") {
-          // First message: {"type":"mse","value":"video/mp4; codecs=\"avc1.4D0029\""}
-          try {
-            const msg = JSON.parse(ev.data);
-            if (msg.type === "mse" && msg.value) {
-              initMSE(msg.value);
-            }
-          } catch (_) {}
-        } else if (ev.data instanceof ArrayBuffer && sb) {
-          pushBuffer(ev.data);
-        }
-      };
-
-      ws.onerror = () => {
-        if (status !== "connected") {
-          status = "error";
-          errorMsg = "Connection failed";
-        }
-      };
-
-      ws.onclose = () => {
-        if (status === "connecting") {
-          status = "error";
-          errorMsg = "Connection closed";
-        }
-      };
-    } catch (e: any) {
-      status = "error";
-      errorMsg = e.message || "Failed to connect";
-    }
+    retryCount = 0;
+    running = true;
+    ctx = canvasEl.getContext("2d");
+    loadFrame();
   }
 
-  function initMSE(mimeType: string) {
-    // mimeType comes as full MIME: 'video/mp4; codecs="avc1.4D0029"'
-    ms = new MediaSource();
-    videoEl.src = URL.createObjectURL(ms);
+  function loadFrame() {
+    if (!running) return;
 
-    ms.addEventListener("sourceopen", () => {
-      try {
-        if (MediaSource.isTypeSupported(mimeType)) {
-          sb = ms!.addSourceBuffer(mimeType);
-        } else {
-          sb = ms!.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
-        }
-        sb.mode = "segments";
-        sb.addEventListener("updateend", flushQueue);
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+
+    img.onload = () => {
+      if (!running || !ctx) return;
+
+      // Resize canvas to match image on first frame
+      if (canvasEl.width !== img.naturalWidth || canvasEl.height !== img.naturalHeight) {
+        canvasEl.width = img.naturalWidth;
+        canvasEl.height = img.naturalHeight;
+      }
+
+      // Draw directly to canvas — zero flicker
+      ctx.drawImage(img, 0, 0);
+
+      if (status !== "connected") {
         status = "connected";
-      } catch (e: any) {
+      }
+      retryCount = 0;
+
+      // Request next frame immediately
+      if (running) {
+        requestAnimationFrame(loadFrame);
+      }
+    };
+
+    img.onerror = () => {
+      if (!running) return;
+      retryCount++;
+      if (retryCount > 10) {
         status = "error";
-        errorMsg = e.message || "Codec not supported";
+        errorMsg = "Stream unavailable";
+        running = false;
+      } else {
+        setTimeout(loadFrame, 1000);
       }
-    });
-  }
+    };
 
-  function pushBuffer(data: ArrayBuffer) {
-    queue.push(data);
-    flushQueue();
-  }
-
-  function flushQueue() {
-    if (!sb || sb.updating || queue.length === 0) return;
-
-    try {
-      sb.appendBuffer(queue.shift()!);
-    } catch (e) {
-      // QuotaExceeded — trim old data
-      if (sb.buffered.length > 0) {
-        const end = sb.buffered.end(sb.buffered.length - 1);
-        const start = sb.buffered.start(0);
-        if (end - start > 20) {
-          try { sb.remove(start, end - 5); } catch (_) {}
-        }
-      }
-    }
-
-    // Keep latency low — skip to live edge
-    if (videoEl && sb && sb.buffered.length > 0) {
-      const end = sb.buffered.end(sb.buffered.length - 1);
-      if (end - videoEl.currentTime > 2) {
-        videoEl.currentTime = end - 0.5;
-      }
-    }
+    // Use sub stream for faster frames in grid
+    img.src = `${GO2RTC}/api/frame.jpeg?src=${encodeURIComponent(streamName)}&t=${Date.now()}`;
   }
 
   function cleanup() {
-    if (ws) {
-      ws.onopen = null;
-      ws.onmessage = null;
-      ws.onerror = null;
-      ws.onclose = null;
-      if (ws.readyState < 2) ws.close();
-      ws = null;
-    }
-    queue = [];
-    if (sb) {
-      try { sb.abort(); } catch (_) {}
-      sb = null;
-    }
-    if (ms && ms.readyState === "open") {
-      try { ms.endOfStream(); } catch (_) {}
-    }
-    ms = null;
-    if (videoEl) {
-      videoEl.removeAttribute("src");
-      videoEl.load();
-    }
+    running = false;
   }
 
   function retry() {
@@ -167,15 +94,12 @@
 </script>
 
 <div class="player-wrapper">
-  <!-- svelte-ignore a11y-media-has-caption -->
-  <video
-    bind:this={videoEl}
-    {muted}
-    autoplay
-    playsinline
+  <canvas
+    bind:this={canvasEl}
     on:click={handleClick}
     class:clickable={true}
-  ></video>
+    class:hidden={status !== "connected"}
+  ></canvas>
 
   {#if status === "connecting"}
     <div class="overlay connecting">
@@ -203,15 +127,16 @@
     justify-content: center;
   }
 
-  video {
+  canvas {
     width: 100%;
     height: 100%;
     object-fit: contain;
     display: block;
+    cursor: pointer;
   }
 
-  video.clickable {
-    cursor: pointer;
+  canvas.hidden {
+    visibility: hidden;
   }
 
   .overlay {
