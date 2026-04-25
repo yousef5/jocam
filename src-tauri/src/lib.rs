@@ -2,6 +2,7 @@ pub mod commands;
 pub mod dahua;
 pub mod device;
 pub mod go2rtc;
+pub mod playback_server;
 pub mod stream_server;
 pub mod xml_import;
 
@@ -9,6 +10,8 @@ use commands::*;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    playback_server::start_server();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())

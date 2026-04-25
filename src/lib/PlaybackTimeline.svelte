@@ -4,11 +4,31 @@
 
   export let recordings: Recording[] = [];
   export let currentRecording: Recording | null = null;
+  export let playbackPositionSeconds: number = -1;
 
   const dispatch = createEventDispatcher<{
     select: Recording;
     clip: { startSeconds: number; endSeconds: number };
+    seek: number;
   }>();
+
+  // --- Zoom state ---
+  type ZoomLevel = 24 | 12 | 6 | 2 | 1;
+  const zoomLevels: ZoomLevel[] = [24, 12, 6, 2, 1];
+  let zoom: ZoomLevel = 24;
+  let viewStartSeconds = 0;
+
+  $: viewDurationSeconds = zoom * 3600;
+  $: viewEndSeconds = viewStartSeconds + viewDurationSeconds;
+
+  function setZoom(level: ZoomLevel) {
+    // Center on current playback position when zooming
+    const center = playbackPositionSeconds >= 0 ? playbackPositionSeconds : 43200;
+    zoom = level;
+    viewStartSeconds = Math.max(0, Math.min(86400 - viewDurationSeconds, center - viewDurationSeconds / 2));
+  }
+
+  // --- Time/position helpers ---
 
   const hours = Array.from({ length: 24 }, (_, i) => i);
 
@@ -20,7 +40,11 @@
   }
 
   function toPct(seconds: number): number {
-    return Math.min(100, Math.max(0, (seconds / 86400) * 100));
+    return Math.min(100, Math.max(0, ((seconds - viewStartSeconds) / viewDurationSeconds) * 100));
+  }
+
+  function secondsFromPct(pct: number): number {
+    return viewStartSeconds + (pct / 100) * viewDurationSeconds;
   }
 
   function formatTime(seconds: number): string {
@@ -37,15 +61,22 @@
     return d.toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
   }
 
-  // --- Clip range state ---
-  let clipStartPct = -1;
-  let clipEndPct = -1;
-  let dragging: "start" | "end" | "new" | null = null;
-  let trackEl: HTMLDivElement;
+  // --- Visible hours for markers ---
+  $: visibleHours = hours.filter((h) => {
+    const s = h * 3600;
+    return s >= viewStartSeconds && s <= viewEndSeconds;
+  });
 
-  $: hasClip = clipStartPct >= 0 && clipEndPct >= 0 && clipEndPct > clipStartPct;
-  $: clipStartSeconds = (clipStartPct / 100) * 86400;
-  $: clipEndSeconds = (clipEndPct / 100) * 86400;
+  // Marker interval based on zoom
+  $: hourInterval = zoom <= 2 ? 1 : zoom <= 6 ? 1 : 3;
+
+  // --- Playback position indicator ---
+  $: positionPct = playbackPositionSeconds >= 0 ? toPct(playbackPositionSeconds) : -1;
+  $: positionVisible = positionPct >= 0 && positionPct <= 100;
+
+  // --- Seek by dragging position indicator ---
+  let seekDragging = false;
+  let trackEl: HTMLDivElement;
 
   function pctFromEvent(e: MouseEvent): number {
     if (!trackEl) return 0;
@@ -53,44 +84,78 @@
     return Math.min(100, Math.max(0, ((e.clientX - rect.left) / rect.width) * 100));
   }
 
-  function handleTrackMouseDown(e: MouseEvent) {
-    if (e.button !== 0) return;
-    const pct = pctFromEvent(e);
-    // Start a new clip selection
-    clipStartPct = pct;
-    clipEndPct = pct;
-    dragging = "new";
+  function handleIndicatorMouseDown(e: MouseEvent) {
+    e.stopPropagation();
     e.preventDefault();
+    seekDragging = true;
   }
 
   function handleMouseMove(e: MouseEvent) {
-    if (!dragging) return;
-    const pct = pctFromEvent(e);
-    if (dragging === "new" || dragging === "end") {
-      clipEndPct = Math.max(clipStartPct + 0.1, pct);
-    } else if (dragging === "start") {
-      clipStartPct = Math.min(clipEndPct - 0.1, pct);
+    if (seekDragging) {
+      const pct = pctFromEvent(e);
+      const secs = secondsFromPct(pct);
+      dispatch("seek", secs);
+    }
+    if (clipDragging) {
+      const pct = pctFromEvent(e);
+      if (clipDragging === "new" || clipDragging === "end") {
+        clipEndPct = Math.max(clipStartPct + 0.1, pct);
+      } else if (clipDragging === "start") {
+        clipStartPct = Math.min(clipEndPct - 0.1, pct);
+      }
     }
   }
 
   function handleMouseUp() {
-    if (dragging) {
-      dragging = null;
+    if (seekDragging) {
+      seekDragging = false;
+    }
+    if (clipDragging) {
+      clipDragging = null;
       if (hasClip) {
-        dispatch("clip", { startSeconds: clipStartSeconds, endSeconds: clipEndSeconds });
+        dispatch("clip", {
+          startSeconds: secondsFromPct(clipStartPct),
+          endSeconds: secondsFromPct(clipEndPct),
+        });
       }
     }
+  }
+
+  // --- Clip range state ---
+  let clipStartPct = -1;
+  let clipEndPct = -1;
+  let clipDragging: "start" | "end" | "new" | null = null;
+
+  $: hasClip = clipStartPct >= 0 && clipEndPct >= 0 && clipEndPct > clipStartPct;
+  $: clipStartSeconds = secondsFromPct(clipStartPct);
+  $: clipEndSeconds = secondsFromPct(clipEndPct);
+
+  function handleTrackMouseDown(e: MouseEvent) {
+    if (e.button !== 0) return;
+    const pct = pctFromEvent(e);
+    clipStartPct = pct;
+    clipEndPct = pct;
+    clipDragging = "new";
+    e.preventDefault();
   }
 
   function handleHandleMouseDown(e: MouseEvent, which: "start" | "end") {
     e.stopPropagation();
     e.preventDefault();
-    dragging = which;
+    clipDragging = which;
   }
 
   function clearClip() {
     clipStartPct = -1;
     clipEndPct = -1;
+  }
+
+  // --- Pan (scroll wheel) ---
+  function handleWheel(e: WheelEvent) {
+    if (zoom === 24) return;
+    e.preventDefault();
+    const step = viewDurationSeconds * 0.1;
+    viewStartSeconds = Math.max(0, Math.min(86400 - viewDurationSeconds, viewStartSeconds + (e.deltaY > 0 ? step : -step)));
   }
 
   // Tooltip
@@ -102,12 +167,24 @@
 <svelte:window on:mousemove={handleMouseMove} on:mouseup={handleMouseUp} />
 
 <div class="timeline">
+  <!-- Zoom controls -->
+  <div class="zoom-row">
+    {#each zoomLevels as level}
+      <button
+        class="zoom-btn"
+        class:active={zoom === level}
+        on:click={() => setZoom(level)}
+      >{level}h</button>
+    {/each}
+    <span class="zoom-range">{formatTime(viewStartSeconds)} — {formatTime(viewEndSeconds)}</span>
+  </div>
+
   <!-- Hour markers -->
   <div class="hour-markers">
-    {#each hours as h}
-      {#if h % 3 === 0}
+    {#each visibleHours as h}
+      {#if h % hourInterval === 0}
         <div class="hour-label" style="left: {toPct(h * 3600)}%">
-          {String(h).padStart(2, "0")}
+          {String(h).padStart(2, "0")}:00
         </div>
       {/if}
     {/each}
@@ -119,27 +196,32 @@
     class="bar-track"
     bind:this={trackEl}
     on:mousedown={handleTrackMouseDown}
+    on:wheel={handleWheel}
   >
     <!-- Tick lines -->
-    {#each hours as h}
+    {#each visibleHours as h}
       <div class="tick" style="left: {toPct(h * 3600)}%"></div>
     {/each}
 
     <!-- Recording segments -->
     {#each recordings as rec (rec.file_path)}
-      {@const startPct = toPct(toSecondsOfDay(rec.start_time))}
-      {@const endPct = toPct(toSecondsOfDay(rec.end_time))}
+      {@const startSec = toSecondsOfDay(rec.start_time)}
+      {@const endSec = toSecondsOfDay(rec.end_time)}
+      {@const startPct = toPct(startSec)}
+      {@const endPct = toPct(endSec)}
       {@const widthPct = Math.max(0.3, endPct - startPct)}
-      <button
-        class="segment"
-        class:active={currentRecording === rec}
-        style="left: {startPct}%; width: {widthPct}%;"
-        on:click|stopPropagation={() => dispatch("select", rec)}
-        on:mouseenter={() => { hoveredRec = rec; }}
-        on:mouseleave={() => { hoveredRec = null; }}
-        on:mousemove={(e) => { tooltipX = e.clientX; tooltipY = e.clientY; }}
-        aria-label="Recording {formatRecTime(rec.start_time)} to {formatRecTime(rec.end_time)}"
-      ></button>
+      {#if endPct > 0 && startPct < 100}
+        <button
+          class="segment"
+          class:active={currentRecording === rec}
+          style="left: {Math.max(0, startPct)}%; width: {Math.min(100, widthPct)}%;"
+          on:click|stopPropagation={() => dispatch("select", rec)}
+          on:mouseenter={() => { hoveredRec = rec; }}
+          on:mouseleave={() => { hoveredRec = null; }}
+          on:mousemove={(e) => { tooltipX = e.clientX; tooltipY = e.clientY; }}
+          aria-label="Recording {formatRecTime(rec.start_time)} to {formatRecTime(rec.end_time)}"
+        ></button>
+      {/if}
     {/each}
 
     <!-- Clip range overlay -->
@@ -150,16 +232,29 @@
       ></div>
       <!-- svelte-ignore a11y-no-static-element-interactions -->
       <div
-        class="clip-handle clip-handle-start"
+        class="clip-handle"
         style="left: {clipStartPct}%;"
         on:mousedown={(e) => handleHandleMouseDown(e, "start")}
       ></div>
       <!-- svelte-ignore a11y-no-static-element-interactions -->
       <div
-        class="clip-handle clip-handle-end"
+        class="clip-handle"
         style="left: {clipEndPct}%;"
         on:mousedown={(e) => handleHandleMouseDown(e, "end")}
       ></div>
+    {/if}
+
+    <!-- Playback position indicator -->
+    {#if positionVisible}
+      <!-- svelte-ignore a11y-no-static-element-interactions -->
+      <div
+        class="position-indicator"
+        style="left: {positionPct}%;"
+        on:mousedown={handleIndicatorMouseDown}
+      >
+        <div class="position-head"></div>
+        <div class="position-line"></div>
+      </div>
     {/if}
   </div>
 
@@ -195,6 +290,38 @@
     padding: 4px 0 0;
   }
 
+  /* Zoom controls */
+  .zoom-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-bottom: 4px;
+  }
+
+  .zoom-btn {
+    padding: 2px 8px;
+    font-size: 10px;
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    border-radius: var(--radius-sm);
+    min-width: unset;
+  }
+
+  .zoom-btn.active {
+    background: var(--accent);
+    color: #111;
+    font-weight: 600;
+  }
+
+  .zoom-range {
+    margin-left: auto;
+    font-size: 10px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    font-family: "JetBrains Mono", monospace;
+  }
+
+  /* Hour markers */
   .hour-markers {
     position: relative;
     height: 16px;
@@ -211,9 +338,10 @@
 
   .hour-label:first-child { transform: translateX(0); }
 
+  /* Bar track */
   .bar-track {
     position: relative;
-    height: 32px;
+    height: 36px;
     background: var(--bg-secondary);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
@@ -275,6 +403,34 @@
 
   .clip-handle:hover {
     background: #ffb74d;
+  }
+
+  /* Playback position indicator */
+  .position-indicator {
+    position: absolute;
+    top: -6px;
+    height: calc(100% + 6px);
+    z-index: 5;
+    transform: translateX(-50%);
+    cursor: ew-resize;
+    pointer-events: auto;
+  }
+
+  .position-head {
+    width: 10px;
+    height: 10px;
+    background: #ef5350;
+    border-radius: 50%;
+    margin-left: -4px;
+    box-shadow: 0 0 4px rgba(239, 83, 80, 0.6);
+  }
+
+  .position-line {
+    width: 2px;
+    height: calc(100% - 10px);
+    background: #ef5350;
+    margin-left: -0.5px;
+    box-shadow: 0 0 3px rgba(239, 83, 80, 0.4);
   }
 
   /* Clip info */

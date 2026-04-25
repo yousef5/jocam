@@ -46,10 +46,20 @@
   $: currentRecording = currentIndex >= 0 && currentIndex < recordings.length
     ? recordings[currentIndex] : null;
 
+  const PLAYBACK_SERVER = "http://127.0.0.1:9081";
+
   $: videoSrc = (() => {
     if (!currentRecording) return "";
-    const encoded = encodeURIComponent(currentRecording.file_path);
-    return `http://${device.ip}/cgi-bin/RPC_Loadfile/${encoded}`;
+    const encodedPath = encodeURIComponent(currentRecording.file_path);
+    const encodedId = encodeURIComponent(device.id);
+    return `${PLAYBACK_SERVER}/playback?device_id=${encodedId}&file_path=${encodedPath}`;
+  })();
+
+  // Current playback position as seconds-of-day (for timeline indicator)
+  $: playbackPositionSeconds = (() => {
+    if (!currentRecording) return -1;
+    const recStart = toSecondsOfDay(currentRecording.start_time);
+    return recStart + currentTime;
   })();
 
   function playRecording(rec: Recording) {
@@ -111,6 +121,24 @@
 
   function handleClipChange(e: CustomEvent<{ startSeconds: number; endSeconds: number }>) {
     clipRange = e.detail;
+  }
+
+  function handleTimelineSeek(e: CustomEvent<number>) {
+    const targetSecondsOfDay = e.detail;
+    // Find which recording contains this time
+    for (let i = 0; i < recordings.length; i++) {
+      const recStart = toSecondsOfDay(recordings[i].start_time);
+      const recEnd = toSecondsOfDay(recordings[i].end_time);
+      if (targetSecondsOfDay >= recStart && targetSecondsOfDay <= recEnd) {
+        currentIndex = i;
+        // Wait for video to load, then seek within it
+        const offset = targetSecondsOfDay - recStart;
+        setTimeout(() => {
+          if (videoEl) videoEl.currentTime = offset;
+        }, 200);
+        return;
+      }
+    }
   }
 
   async function handleDownloadClip() {
@@ -264,8 +292,10 @@
     <PlaybackTimeline
       {recordings}
       {currentRecording}
+      {playbackPositionSeconds}
       on:select={(e) => playRecording(e.detail)}
       on:clip={handleClipChange}
+      on:seek={handleTimelineSeek}
     />
     {#if clipRange}
       <div class="clip-download-row">
