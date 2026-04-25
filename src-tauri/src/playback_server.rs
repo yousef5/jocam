@@ -27,11 +27,11 @@ pub fn prepare_recording(device_id: &str, file_path: &str) -> Result<String, Str
         return Ok(filename);
     }
 
-    let encoded_path = urlencoding::encode(file_path);
+    // Don't URL-encode the file_path — Dahua RPC_Loadfile expects the raw path
     let encoded_pass = urlencoding::encode(&dev.password);
     let source_url = format!(
-        "http://{}:{}@{}/cgi-bin/RPC_Loadfile/{}",
-        dev.username, encoded_pass, dev.ip, encoded_path
+        "http://{}:{}@{}/cgi-bin/RPC_Loadfile{}",
+        dev.username, encoded_pass, dev.ip, file_path
     );
 
     let out_str = out_path.to_string_lossy().to_string();
@@ -40,6 +40,8 @@ pub fn prepare_recording(device_id: &str, file_path: &str) -> Result<String, Str
     let output = std::process::Command::new("ffmpeg")
         .args([
             "-y",
+            "-loglevel",
+            "error",
             "-i",
             &source_url,
             "-c:v",
@@ -65,6 +67,8 @@ pub fn prepare_recording(device_id: &str, file_path: &str) -> Result<String, Str
     let output = std::process::Command::new("ffmpeg")
         .args([
             "-y",
+            "-loglevel",
+            "error",
             "-i",
             &source_url,
             "-c:v",
@@ -90,7 +94,7 @@ pub fn prepare_recording(device_id: &str, file_path: &str) -> Result<String, Str
         let _ = std::fs::remove_file(&out_path);
         return Err(format!(
             "ffmpeg failed: {}",
-            stderr.chars().take(500).collect::<String>()
+            stderr.chars().take(2000).collect::<String>()
         ));
     }
 

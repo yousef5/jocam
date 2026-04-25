@@ -241,17 +241,17 @@ impl DahuaClient {
         start_offset: f64,
         duration: f64,
     ) -> Result<Vec<u8>, String> {
-        let encoded_path = urlencoding::encode(file_path);
         let source_url = format!(
-            "http://{}:{}@{}/cgi-bin/RPC_Loadfile/{}",
+            "http://{}:{}@{}/cgi-bin/RPC_Loadfile{}",
             self.username,
             urlencoding::encode(&self.password),
             self.ip,
-            encoded_path
+            file_path
         );
 
         let child = std::process::Command::new("ffmpeg")
             .args([
+                "-loglevel", "error",
                 "-ss", &format!("{:.2}", start_offset),
                 "-i", &source_url,
                 "-t", &format!("{:.2}", duration),
@@ -272,12 +272,13 @@ impl DahuaClient {
             // Retry with re-encoding if copy mode failed
             let child = std::process::Command::new("ffmpeg")
                 .args([
+                    "-loglevel", "error",
                     "-ss", &format!("{:.2}", start_offset),
                     "-i", &source_url,
                     "-t", &format!("{:.2}", duration),
                     "-c:v", "libx264",
                     "-preset", "fast",
-                    "-c:a", "aac",
+                    "-an",
                     "-f", "mp4",
                     "-movflags", "+frag_keyframe+empty_moov",
                     "pipe:1",
