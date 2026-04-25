@@ -62,7 +62,8 @@ impl DahuaClient {
             .ok_or("No WWW-Authenticate header")?
             .to_str().map_err(|e| e.to_string())?.to_string();
 
-        let context = digest_auth::AuthContext::new(&self.username, &self.password, &url);
+        // digest_auth expects the URI path, not the full URL
+        let context = digest_auth::AuthContext::new(&self.username, &self.password, path);
         let mut prompt = digest_auth::parse(&www_auth).map_err(|e| e.to_string())?;
         let answer = prompt.respond(&context).map_err(|e| e.to_string())?;
 
@@ -91,7 +92,8 @@ impl DahuaClient {
             .ok_or("No WWW-Authenticate header")?
             .to_str().map_err(|e| e.to_string())?.to_string();
 
-        let context = digest_auth::AuthContext::new(&self.username, &self.password, &url);
+        // digest_auth expects the URI path, not the full URL
+        let context = digest_auth::AuthContext::new(&self.username, &self.password, path);
         let mut prompt = digest_auth::parse(&www_auth).map_err(|e| e.to_string())?;
         let answer = prompt.respond(&context).map_err(|e| e.to_string())?;
 
