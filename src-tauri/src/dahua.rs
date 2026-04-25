@@ -105,24 +105,76 @@ impl DahuaClient {
     }
 
     pub async fn test_connection(&self) -> ConnectionResult {
-        match self.digest_get("/cgi-bin/magicBox.cgi?action=getProductDefinition&name=MaxVideoInputNum").await {
+        // Use getDeviceType as it's supported on all Dahua devices
+        match self.digest_get("/cgi-bin/magicBox.cgi?action=getDeviceType").await {
             Ok(body) => {
-                let count = parse_key_value(&body, "table.MaxVideoInputNum")
-                    .and_then(|v| v.parse::<u32>().ok());
-                ConnectionResult { success: true, message: "Connected successfully".into(), channel_count: count }
+                let device_type = parse_key_value(&body, "type").unwrap_or_default();
+                // Try to get channel count via ChannelTitle
+                let channel_count = match self.digest_get("/cgi-bin/configManager.cgi?action=getConfig&name=ChannelTitle").await {
+                    Ok(ch_body) => {
+                        let max_ch = ch_body.lines()
+                            .filter(|l| l.contains("ChannelTitle[") && l.contains("].Name="))
+                            .count() as u32;
+                        if max_ch > 0 { Some(max_ch) } else { None }
+                    }
+                    Err(_) => None,
+                };
+                let msg = if device_type.is_empty() {
+                    "Connected successfully".to_string()
+                } else {
+                    format!("Connected - {}", device_type)
+                };
+                ConnectionResult { success: true, message: msg, channel_count }
             }
             Err(e) => ConnectionResult { success: false, message: e, channel_count: None },
         }
     }
 
     pub async fn detect_channels(&self) -> Result<Vec<Channel>, String> {
-        let body = self.digest_get("/cgi-bin/magicBox.cgi?action=getProductDefinition&name=MaxVideoInputNum").await?;
-        let max = parse_key_value(&body, "table.MaxVideoInputNum")
-            .and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
+        // Use ChannelTitle config which is supported across all Dahua firmware
+        let body = self.digest_get("/cgi-bin/configManager.cgi?action=getConfig&name=ChannelTitle").await?;
 
-        Ok((1..=max).map(|n| Channel {
-            number: n, name: format!("Channel {}", n), enabled: true,
-        }).collect())
+        let mut channels = Vec::new();
+        for line in body.lines() {
+            let trimmed = line.trim();
+            // Parse lines like: table.ChannelTitle[0].Name=CAM 1
+            if let Some(rest) = trimmed.strip_prefix("table.ChannelTitle[") {
+                if let Some(idx_end) = rest.find(']') {
+                    if let Ok(idx) = rest[..idx_end].parse::<u32>() {
+                        if rest[idx_end..].starts_with("].Name=") {
+                            let name = rest[idx_end + 7..].to_string();
+                            // Channel numbers are 1-based, indices are 0-based
+                            let number = idx + 1;
+                            // Avoid duplicates
+                            if !channels.iter().any(|c: &Channel| c.number == number) {
+                                channels.push(Channel {
+                                    number,
+                                    name: if name.is_empty() { format!("Channel {}", number) } else { name },
+                                    enabled: true,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if channels.is_empty() {
+            // Fallback: try getProductDefinition
+            if let Ok(body) = self.digest_get("/cgi-bin/magicBox.cgi?action=getProductDefinition&name=MaxVideoInputNum").await {
+                let max = parse_key_value(&body, "table.MaxVideoInputNum")
+                    .and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
+                channels = (1..=max).map(|n| Channel {
+                    number: n, name: format!("Channel {}", n), enabled: true,
+                }).collect();
+            }
+        }
+
+        if channels.is_empty() {
+            channels.push(Channel { number: 1, name: "Channel 1".into(), enabled: true });
+        }
+
+        Ok(channels)
     }
 
     pub async fn ptz_control(&self, channel: u32, action: &str, speed: u8) -> Result<bool, String> {
