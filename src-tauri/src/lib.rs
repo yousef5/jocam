@@ -1,3 +1,8 @@
+pub mod device;
+pub mod xml_import;
+pub mod go2rtc;
+pub mod dahua;
+
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
 fn greet(name: &str) -> String {
