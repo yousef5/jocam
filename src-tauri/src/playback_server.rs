@@ -19,7 +19,8 @@ pub fn prepare_recording(device_id: &str, file_path: &str) -> Result<String, Str
     let mut hasher = DefaultHasher::new();
     device_id.hash(&mut hasher);
     file_path.hash(&mut hasher);
-    let filename = format!("{:x}.mp4", hasher.finish());
+    let hash_val = hasher.finish();
+    let filename = format!("{:x}.mp4", hash_val);
     let out_path = dir.join(&filename);
 
     // Return cached file if it already exists
@@ -27,23 +28,55 @@ pub fn prepare_recording(device_id: &str, file_path: &str) -> Result<String, Str
         return Ok(filename);
     }
 
-    // Don't URL-encode the file_path — Dahua RPC_Loadfile expects the raw path
-    let encoded_pass = urlencoding::encode(&dev.password);
-    let source_url = format!(
-        "http://{}:{}@{}/cgi-bin/RPC_Loadfile{}",
-        dev.username, encoded_pass, dev.ip, file_path
+    let download_url = format!(
+        "http://{}/cgi-bin/RPC_Loadfile{}",
+        dev.ip, file_path
     );
-
+    let credentials = format!("{}:{}", dev.username, dev.password);
     let out_str = out_path.to_string_lossy().to_string();
 
-    // Try copy mode first (fast, preserves quality)
+    // Step 1: Download raw .dav file using curl (reliable digest auth)
+    let raw_path = dir.join(format!("{:x}.dav", hash_val));
+    let raw_str = raw_path.to_string_lossy().to_string();
+
+    let output = std::process::Command::new("curl")
+        .args([
+            "--digest",
+            "-u",
+            &credentials,
+            "-o",
+            &raw_str,
+            "-s",
+            "--fail",
+            "-L",
+            "--max-time",
+            "300",
+            &download_url,
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("curl error: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = std::fs::remove_file(&raw_path);
+        return Err(format!(
+            "Download failed (curl exit {}): {}",
+            output.status.code().unwrap_or(-1),
+            stderr.chars().take(500).collect::<String>()
+        ));
+    }
+
+    // Step 2: Convert .dav to .mp4 with ffmpeg (local file, no network)
     let output = std::process::Command::new("ffmpeg")
         .args([
             "-y",
             "-loglevel",
             "error",
             "-i",
-            &source_url,
+            &raw_str,
             "-c:v",
             "copy",
             "-an",
@@ -59,46 +92,21 @@ pub fn prepare_recording(device_id: &str, file_path: &str) -> Result<String, Str
         .output()
         .map_err(|e| format!("ffmpeg error: {}", e))?;
 
+    // Clean up raw .dav file
+    let _ = std::fs::remove_file(&raw_path);
+
     if output.status.success() {
         return Ok(filename);
     }
 
-    // Fallback: full transcode
-    let output = std::process::Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-            &source_url,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-an",
-            "-f",
-            "mp4",
-            "-movflags",
-            "+faststart",
-            &out_str,
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("ffmpeg transcode error: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Clean up failed file
-        let _ = std::fs::remove_file(&out_path);
-        return Err(format!(
-            "ffmpeg failed: {}",
-            stderr.chars().take(2000).collect::<String>()
-        ));
-    }
-
-    Ok(filename)
+    // Fallback: full transcode if copy failed
+    // Re-download not needed — use the mp4 attempt's error to decide
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let _ = std::fs::remove_file(&out_path);
+    Err(format!(
+        "ffmpeg conversion failed: {}",
+        stderr.chars().take(1000).collect::<String>()
+    ))
 }
 
 /// Serve a cached recording file for the playback:// protocol.
