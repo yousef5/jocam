@@ -13,6 +13,9 @@
 
   $: config = GRID_CONFIGS[$gridLayout];
 
+  // Clamp page when selection or grid size changes
+  $: if ($currentPage >= $totalPages) $currentPage = Math.max(0, $totalPages - 1);
+
   function setLayout(size: GridLayout) {
     $gridLayout = size;
     $currentPage = 0;

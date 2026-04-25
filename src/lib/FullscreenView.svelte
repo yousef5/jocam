@@ -9,7 +9,7 @@
 
   const dispatch = createEventDispatcher<{ close: void }>();
 
-  let showPtz = true;
+  let showPtz = false;
   let useSubStream = false;
   let snapshotError = "";
 

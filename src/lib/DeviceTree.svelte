@@ -176,6 +176,19 @@
     if (newName && newName !== device.name) {
       try {
         const updated = await updateDevice(device.id, { name: newName });
+        // Update selectedChannels: old stream names → new stream names
+        const enabled = getEnabledChannels(device);
+        selectedChannels.update((set) => {
+          const next = new Set(set);
+          for (const ch of enabled) {
+            const oldName = buildStreamName(device, ch);
+            if (next.has(oldName)) {
+              next.delete(oldName);
+              next.add(buildStreamName({ ...device, name: newName } as Device, ch));
+            }
+          }
+          return next;
+        });
         devices.update((devs) =>
           devs.map((d) => (d.id === device.id ? updated : d))
         );
@@ -223,11 +236,16 @@
     dispatch("fullscreen", { device, channel, streamName });
   }
 
-  // --- Autofocus action for rename inputs ---
+  // --- Svelte actions ---
 
   function autofocus(node: HTMLInputElement) {
     node.focus();
     node.select();
+  }
+
+  function indeterminate(node: HTMLInputElement, value: boolean) {
+    node.indeterminate = value;
+    return { update(v: boolean) { node.indeterminate = v; } };
   }
 
   // --- Selected count ---
@@ -248,7 +266,7 @@
         <input
           type="checkbox"
           checked={selState === "all"}
-          indeterminate={selState === "some"}
+          use:indeterminate={selState === "some"}
           on:change={() => toggleDevice(device)}
           class="device-checkbox"
         />
