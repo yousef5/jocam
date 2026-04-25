@@ -11,7 +11,7 @@
   let imgEl: HTMLImageElement;
   let status: Status = "connecting";
   let errorMsg = "";
-  let interval: ReturnType<typeof setInterval> | null = null;
+  let running = false;
   let retryCount = 0;
 
   const GO2RTC = "http://localhost:1984";
@@ -20,14 +20,12 @@
     status = "connecting";
     errorMsg = "";
     retryCount = 0;
+    running = true;
     loadFrame();
-    // Refresh at ~5 fps for grid view, fast enough for monitoring
-    interval = setInterval(loadFrame, 200);
   }
 
   function loadFrame() {
-    if (!imgEl) return;
-    // Add timestamp to prevent caching
+    if (!imgEl || !running) return;
     imgEl.src = `${GO2RTC}/api/frame.jpeg?src=${encodeURIComponent(streamName)}&t=${Date.now()}`;
   }
 
@@ -36,26 +34,28 @@
       status = "connected";
     }
     retryCount = 0;
+    // Wait a short delay then load next frame (sequential, not overlapping)
+    if (running) {
+      setTimeout(loadFrame, 100);
+    }
   }
 
   function handleError() {
     retryCount++;
-    if (retryCount > 3) {
+    if (retryCount > 5) {
       status = "error";
       errorMsg = "Stream unavailable";
-      stopInterval();
-    }
-  }
-
-  function stopInterval() {
-    if (interval) {
-      clearInterval(interval);
-      interval = null;
+      running = false;
+    } else {
+      // Retry after a delay
+      if (running) {
+        setTimeout(loadFrame, 2000);
+      }
     }
   }
 
   function cleanup() {
-    stopInterval();
+    running = false;
     if (imgEl) {
       imgEl.src = "";
     }
