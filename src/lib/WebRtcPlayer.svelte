@@ -23,6 +23,13 @@
     errorMsg = "";
     cleanup();
 
+    // Check if MSE is available
+    if (typeof MediaSource === "undefined") {
+      status = "error";
+      errorMsg = "MediaSource not supported in this webview";
+      return;
+    }
+
     try {
       ws = new WebSocket(`ws://${GO2RTC}/api/ws?src=${encodeURIComponent(streamName)}`);
       ws.binaryType = "arraybuffer";
